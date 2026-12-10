@@ -100,7 +100,7 @@ This generates:
 
 - a single entrypoint: `pipeline.py`
 
-- `config.toml` (metadata + execution parameters)
+- `config.toml` (metadata + execution parameters). For training pipelines it ends with the optional deploy settings as comments (model version description, image, tags and labels, `[[models]]`), ready to uncomment; see **Deploy** below.
 
 - `Dockerfile` and `.dockerignore`
 
