@@ -6,7 +6,9 @@ from picsellia import Client
 from picsellia.exceptions import ResourceNotFoundError
 from picsellia.types.enums import Framework, InferenceType
 
-from picsellia_pipelines_cli.commands.training.templates.simple_template import SimpleTrainingTemplate
+from picsellia_pipelines_cli.commands.training.templates.simple_template import (
+    SimpleTrainingTemplate,
+)
 from picsellia_pipelines_cli.commands.training.templates.yolov8_template import (
     YOLOV8TrainingTemplate,
 )
@@ -108,6 +110,8 @@ def init_training(
         config.config.setdefault("model_version", {})
         config.config["model_version"].update({"id": model_id})
         config.save()
+        # save() rewrites the file without comments: add the deploy settings guide back.
+        template_instance.append_config_toml_comments(config.config_path)
 
         kv("Mode", "run_config.toml (non-interactive)")
         kv("Model version id", model_id)
@@ -137,6 +141,8 @@ def init_training(
         framework=framework,
         inference_type=inference_type,
     )
+    # save() rewrites the file without comments: add the deploy settings guide back.
+    template_instance.append_config_toml_comments(config.config_path)
 
     # Next steps
     section("Next steps")

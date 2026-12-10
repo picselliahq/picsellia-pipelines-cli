@@ -1,3 +1,6 @@
+from picsellia_pipelines_cli.commands.training.templates.config_guide import (
+    TRAINING_CONFIG_GUIDE,
+)
 from picsellia_pipelines_cli.utils.base_template import BaseTemplate
 
 TRAINING_PIPELINE_TRAINING = """import argparse
@@ -206,6 +209,9 @@ class SimpleTrainingTemplate(BaseTemplate):
                 "uv sync --python=$(which python3.10) --project {pipeline_dir}",
                 "uv pip install --python=$(which python3.10) -r ./{pipeline_dir}/requirements.txt",
             ).format(pipeline_dir=self.pipeline_dir)
+
+    def get_config_toml_comments(self) -> str:
+        return TRAINING_CONFIG_GUIDE
 
     def get_run_config_toml(self) -> str:
         return TRAINING_RUN_CONFIG.format(pipeline_name=self.pipeline_name)

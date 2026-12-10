@@ -100,7 +100,7 @@ This generates:
 
 - a single entrypoint: `pipeline.py`
 
-- `config.toml` (metadata + execution parameters)
+- `config.toml` (metadata + execution parameters). For training pipelines it ends with the optional deploy settings as comments (model version description, image, tags and labels, `[[models]]`), ready to uncomment; see **Deploy** below.
 
 - `Dockerfile` and `.dockerignore`
 
@@ -362,6 +362,54 @@ inference_type = "OBJECT_DETECTION"
 ```
 
 `deploy` propagates Docker image/tag and default parameters to every listed model version.
+
+**Description, image, tags and labels** (optional): declare `description`, `thumbnail`, `tags` and `labels` on a target (`[model_version]` or a `[[model_versions]]` row), and `deploy` sets them on that model version. Each target has its own values; nothing is shared between targets.
+
+```toml
+[[model_versions]]
+origin_name = "MyModel"
+name = "v1"
+framework = "ONNX"
+inference_type = "OBJECT_DETECTION"
+description = """
+# My training pipeline
+
+Requirements, parameters, outputs...
+"""
+thumbnail = "assets/thumbnail.png"
+tags = ["yolov8", "detection"]
+labels = ["car", "person", "bike"]   # → {"0": "car", "1": "person", "2": "bike"}
+
+[[model_versions]]          # no description, image, tags or labels: left untouched
+origin_name = "MyModel"
+name = "v2"
+framework = "ONNX"
+inference_type = "OBJECT_DETECTION"
+```
+
+- **`description`**: markdown is supported. It is **replaced at each deploy**, so edits made on the platform are overwritten.
+- **`thumbnail`**: path to a `.png`, `.jpg` or `.jpeg` file, relative to the pipeline folder. It is **uploaded again at each deploy**. For the image of the model itself, see **Models** below.
+- **`tags`**: `deploy` makes the tags of the model version **exactly** this list: missing tags are added (and created in the organization if needed), and tags that are not in the list are **removed**, including tags added on the platform. `tags = []` removes them all.
+- **`labels`**: the labelmap of the model version, in the order of the classes the model outputs. A list gives indexes from 0; use a table for other indexes: `labels = { "1" = "car", "2" = "person" }`. It is **replaced at each deploy**. An empty labelmap is refused, so it can never be wiped by mistake: remove the key to leave the platform labels untouched.
+- **Missing or empty** (`description = ""`, `thumbnail = ""`): `deploy` leaves the platform value untouched.
+- Values are checked before the Docker build: `deploy` stops on a missing image file, a non-PNG / JPEG image, tags that are not a list of non-empty strings (duplicates and surrounding spaces are ignored), or labels with an empty or duplicate name or an index that is not a non-negative integer.
+- `[metadata] description` stays the description of the pipeline itself: it is shown by the CLI but **not** sent to the model versions. `thumbnail`, `tags` or `labels` written in `[metadata]` are ignored, with a warning.
+
+**Models** (optional): each target's `origin_name` is the model that holds the version. `deploy` reuses the model of that name in your organization, and creates it only if it does not exist. To give a created model a description, tags and an image, add a `[[models]]` entry with the same name:
+
+```toml
+[[models]]
+name = "MyModel"                  # = origin_name of one or more targets
+description = "YOLOv8 detectors exported to ONNX"
+tags = ["yolov8", "detection"]    # model tags, separate from model version tags
+thumbnail = "assets/model.png"    # .png / .jpg / .jpeg, relative to the pipeline folder
+```
+
+- Applied **only when `deploy` creates the model** (during the pre-check, before the Docker build). An existing model is **never modified**, as it may be shared with other pipelines.
+- Without a `[[models]]` entry, a new model is created with its name only.
+- Checked before anything is created: each entry needs a `name` that matches a target `origin_name` (catches typos), names are unique, only `name`, `description`, `tags` and `thumbnail` are allowed, and the image must exist and be a PNG / JPEG.
+- The model image is not exposed by the Picsellia SDK: `deploy` sets it the way the web app does. To change the image of an existing model, use the web app (model Settings → General).
+- Framework and inference type are set on model versions, not on models.
 
 **Dataset constraints** (optional): declare which dataset versions the training expects, as named groups of aliases. Picsellia uses them to assign dataset versions when an experiment is created from the model version (Model version → Settings → Constraints).
 
