@@ -1,7 +1,7 @@
 from pathlib import Path
 
 import typer
-from picsellia import Client, ModelVersion, Tag
+from picsellia import Client, Model, ModelVersion, Tag
 from picsellia.exceptions import ResourceNotFoundError
 from picsellia.types.enums import Framework, InferenceType, ObjectDataType
 
@@ -49,6 +49,8 @@ def deploy_training(
            when [dataset_constraints] is declared, its dataset version constraints.
            description, thumbnail and tags declared on a target ([model_version] or
            a [[model_versions]] row) are set on that model version (see README).
+        A model created by the deploy gets the description and tags of its
+        [[models]] entry; an existing model is never modified.
 
     Args:
         pipeline_name: The name of the pipeline project to deploy.
@@ -93,6 +95,14 @@ def deploy_training(
         )
 
     # Validate before building the image so a config error fails fast.
+    model_settings = _parse_models(pipeline_config.config.get("models"), model_targets)
+    section("Models (applied only when created)")
+    if not model_settings:
+        kv("Status", "no [[models]] — new models are created with their name only")
+    for model_name, settings in model_settings.items():
+        declared = [key for key in ("description", "tags") if key in settings]
+        kv(model_name, ", ".join(declared) if declared else "name only")
+
     dataset_constraints = parse_dataset_constraints(pipeline_config.config)
     section("🗂️ Dataset constraints")
     if dataset_constraints is None:
@@ -115,6 +125,7 @@ def deploy_training(
         client=client,
         model_targets=model_targets,
         default_parameters=default_parameters,
+        model_settings=model_settings,
         apply_deployment=False,
     )
     _log_model_version_results(precheck_results, title="Pre-check results")
@@ -154,6 +165,7 @@ def deploy_training(
             image_name=image_name,
             image_tag=pipeline_config.get("docker", "image_tag"),
             dataset_constraints=dataset_constraints,
+            model_settings=model_settings,
             apply_deployment=True,
         )
         _log_model_version_results(deploy_results, title="Deploy results")
@@ -404,16 +416,115 @@ def _parse_tags(value, field: str) -> list[str] | None:
     return list(dict.fromkeys(tag.strip() for tag in value))
 
 
+def _get_or_create_tag(name: str, cache: dict[str, Tag], find, create) -> Tag:
+    """Find an organization tag by name with `find`, creating it with `create`."""
+    if name not in cache:
+        try:
+            cache[name] = find(name)
+        except ResourceNotFoundError:
+            cache[name] = create(name)
+    return cache[name]
+
+
 def _get_or_create_model_version_tag(
     client: Client, name: str, cache: dict[str, Tag]
 ) -> Tag:
     """Find an organization model version tag by name, creating it if missing."""
-    if name not in cache:
-        try:
-            cache[name] = client.find_model_version_tag(name)
-        except ResourceNotFoundError:
-            cache[name] = client.create_model_version_tag(name)
-    return cache[name]
+    return _get_or_create_tag(
+        name, cache, client.find_model_version_tag, client.create_model_version_tag
+    )
+
+
+_MODEL_KEYS = frozenset({"name", "description", "tags"})
+
+
+def _parse_model_entry(entry, field: str) -> tuple[str, dict]:
+    """Validate one [[models]] entry. Returns (name, declared details).
+
+    Raises:
+        typer.Exit: On a malformed entry, an unknown key or a missing name.
+    """
+    if not isinstance(entry, dict):
+        typer.echo(f"❌ Invalid {field} entry.")
+        raise typer.Exit(code=1)
+    unknown = sorted(set(entry) - _MODEL_KEYS)
+    if unknown:
+        typer.echo(
+            f"❌ Unknown key(s) in {field}: {', '.join(unknown)}. "
+            f"Allowed: {', '.join(sorted(_MODEL_KEYS))}."
+        )
+        raise typer.Exit(code=1)
+    name = entry.get("name")
+    if not isinstance(name, str) or not name:
+        typer.echo(f"❌ Missing {field}.name.")
+        raise typer.Exit(code=1)
+    details: dict = {}
+    if "description" in entry:
+        details["description"] = _parse_description(
+            entry["description"], f"{field}.description"
+        )
+    if "tags" in entry:
+        details["tags"] = _parse_tags(entry["tags"], f"{field}.tags")
+    return name, details
+
+
+def _parse_models(value, model_targets: list[dict]) -> dict[str, dict]:
+    """Validate [[models]]: details applied to models created by the deploy.
+
+    Returns {model name: {"description": ..., "tags": [...]}} with only the keys
+    each entry declares. Every name must be the origin_name of a target.
+
+    Raises:
+        typer.Exit: On a malformed entry, an unknown or duplicate name.
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, list):
+        typer.echo(
+            "❌ Invalid config: 'models' must be an array of tables (use [[models]])."
+        )
+        raise typer.Exit(code=1)
+
+    origin_names = {target["origin_name"] for target in model_targets}
+    settings: dict[str, dict] = {}
+    for i, entry in enumerate(value):
+        name, details = _parse_model_entry(entry, f"models[{i}]")
+        if name in settings:
+            typer.echo(f"❌ Duplicate [[models]] entry for '{name}'.")
+            raise typer.Exit(code=1)
+        if name not in origin_names:
+            typer.echo(
+                f"❌ models[{i}].name '{name}' matches no target origin_name "
+                f"({', '.join(sorted(origin_names))})."
+            )
+            raise typer.Exit(code=1)
+        settings[name] = details
+    return settings
+
+
+def _get_or_create_model(
+    client: Client, name: str, settings: dict, tag_cache: dict[str, Tag]
+) -> Model:
+    """Return the model named `name`, creating it with `settings` if missing.
+
+    An existing model is returned as it is: its details are never modified.
+    """
+    try:
+        return client.get_model(name=name)
+    except ResourceNotFoundError:
+        pass
+    model = client.create_model(name=name, description=settings.get("description"))
+    tag_names = settings.get("tags")
+    if tag_names:
+        model.add_tags(
+            [
+                _get_or_create_tag(
+                    tag, tag_cache, client.find_model_tag, client.create_model_tag
+                )
+                for tag in tag_names
+            ]
+        )
+    return model
 
 
 def _sync_model_version_tags(
@@ -486,6 +597,7 @@ def _ensure_model_versions_on_host(
     image_name: str | None = None,
     image_tag: str | None = None,
     dataset_constraints: dict | None = None,
+    model_settings: dict[str, dict] | None = None,
     *,
     apply_deployment: bool = False,
 ) -> list[ModelVersionDeployResult]:
@@ -502,6 +614,8 @@ def _ensure_model_versions_on_host(
         image_tag: Docker tag to attach (deploy phase only).
         dataset_constraints: Dataset version constraints payload to set on each
             version (deploy phase only). None leaves the platform value untouched.
+        model_settings: Details ({"description", "tags"}) of each model by name,
+            applied only when this call creates the model (in either phase).
         apply_deployment: When False, only verify/create resources without updating
             existing versions. When True, push docker image + parameters to each target.
 
@@ -512,6 +626,8 @@ def _ensure_model_versions_on_host(
     docker_flags = ["--gpus all", "--ipc host", "--name training"]
     base_parameters = default_parameters or {}
     tag_cache: dict[str, Tag] = {}
+    model_tag_cache: dict[str, Tag] = {}
+    model_settings = model_settings or {}
 
     for target in model_targets:
         target_label = f"{target['origin_name']}:{target['name']}"
@@ -519,10 +635,12 @@ def _ensure_model_versions_on_host(
         inference_type = InferenceType[target["inference_type"]]
         target_description = target.get("description")
 
-        try:
-            model = client.get_model(name=target["origin_name"])
-        except ResourceNotFoundError:
-            model = client.create_model(name=target["origin_name"])
+        model = _get_or_create_model(
+            client,
+            target["origin_name"],
+            model_settings.get(target["origin_name"], {}),
+            model_tag_cache,
+        )
 
         version_existed = True
         try:

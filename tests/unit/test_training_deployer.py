@@ -12,6 +12,7 @@ from picsellia.types.enums import Framework, InferenceType, ObjectDataType
 from picsellia_pipelines_cli.commands.training.deployer import (
     _ensure_model_versions_on_host,
     _get_model_targets,
+    _parse_models,
     _parse_tags,
     _resolve_thumbnail_path,
     _warn_ignored_metadata_keys,
@@ -26,8 +27,8 @@ TARGET = {
 DESCRIPTION = "# My pipeline\n\nRequirements, parameters, outputs..."
 
 
-def _make_client(*, version_exists: bool):
-    """Fake client whose model.get_version raises ResourceNotFoundError when missing."""
+def _make_client(*, version_exists: bool, model_exists: bool = True):
+    """Fake client whose get_model / get_version raise ResourceNotFoundError when missing."""
     mv = MagicMock(name="model_version")
     mv.framework = Framework.ONNX
     mv.type = InferenceType.OBJECT_DETECTION
@@ -42,11 +43,15 @@ def _make_client(*, version_exists: bool):
     model.create_version.return_value = mv
 
     client = MagicMock(name="client")
-    client.get_model.return_value = model
+    if model_exists:
+        client.get_model.return_value = model
+    else:
+        client.get_model.side_effect = ResourceNotFoundError("missing")
+    client.create_model.return_value = model
     return client, model, mv
 
 
-def _run(client, *, apply_deployment, targets=None, **settings):
+def _run(client, *, apply_deployment, targets=None, model_settings=None, **settings):
     """Deploy to `targets`, or to TARGET declaring `settings` (description, thumbnail, tags)."""
     if targets is None:
         targets = ({**TARGET, **settings},)
@@ -56,6 +61,7 @@ def _run(client, *, apply_deployment, targets=None, **settings):
         default_parameters={"epochs": 3},
         image_name="registry/image" if apply_deployment else None,
         image_tag="1.0.0" if apply_deployment else None,
+        model_settings=model_settings,
         apply_deployment=apply_deployment,
     )
 
@@ -411,3 +417,100 @@ def test_no_warning_for_metadata_description_only(capsys):
     _warn_ignored_metadata_keys({"description": "Pipeline", "name": "p"})
 
     assert capsys.readouterr().out == ""
+
+
+# ── [[models]] ───────────────────────────────────────────────────────────────
+
+MODEL_DETAILS = {"MyModel": {"description": "All detectors", "tags": ["yolo", "known"]}}
+
+
+def _client_creating_model(known_model_tags=()):
+    client, model, mv = _make_client(version_exists=False, model_exists=False)
+    org_tags = {name: _tag(name) for name in known_model_tags}
+
+    def find(name):
+        if name not in org_tags:
+            raise ResourceNotFoundError(name)
+        return org_tags[name]
+
+    client.find_model_tag.side_effect = find
+    client.create_model_tag.side_effect = _tag
+    return client, model, mv
+
+
+@pytest.mark.parametrize("apply_deployment", [False, True])
+def test_missing_model_is_created_with_its_details(apply_deployment):
+    client, model, _mv = _client_creating_model(known_model_tags=["known"])
+
+    _run(client, apply_deployment=apply_deployment, model_settings=MODEL_DETAILS)
+
+    client.create_model.assert_called_once_with(
+        name="MyModel", description="All detectors"
+    )
+    client.create_model_tag.assert_called_once_with("yolo")
+    assert _names(model.add_tags.call_args) == ["yolo", "known"]
+
+
+def test_missing_model_without_details_is_created_with_its_name_only():
+    client, model, _mv = _client_creating_model()
+
+    _run(client, apply_deployment=False)
+
+    client.create_model.assert_called_once_with(name="MyModel", description=None)
+    model.add_tags.assert_not_called()
+
+
+def test_missing_model_with_empty_tags_gets_no_tags():
+    client, model, _mv = _client_creating_model()
+
+    _run(client, apply_deployment=False, model_settings={"MyModel": {"tags": []}})
+
+    model.add_tags.assert_not_called()
+
+
+def test_existing_model_is_never_modified():
+    client, model, _mv = _make_client(version_exists=True)
+
+    _run(client, apply_deployment=True, model_settings=MODEL_DETAILS)
+
+    client.create_model.assert_not_called()
+    model.update.assert_not_called()
+    model.add_tags.assert_not_called()
+    client.find_model_tag.assert_not_called()
+
+
+TARGETS = [TARGET, {**TARGET, "origin_name": "Other"}]
+
+
+def test_parse_models():
+    value = [
+        {"name": "MyModel", "description": "All detectors", "tags": ["a", "a "]},
+        {"name": "Other"},
+    ]
+
+    assert _parse_models(value, TARGETS) == {
+        "MyModel": {"description": "All detectors", "tags": ["a"]},
+        "Other": {},
+    }
+
+
+def test_parse_models_absent():
+    assert _parse_models(None, TARGETS) == {}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"name": "MyModel"},  # [models] table instead of [[models]]
+        [{"description": "no name"}],
+        [{"name": "MyModel"}, {"name": "MyModel"}],
+        [{"name": "Typo"}],
+        [{"name": "MyModel", "private": True}],
+        [{"name": "MyModel", "tags": "yolo"}],
+        [{"name": "MyModel", "description": 3}],
+        ["MyModel"],
+    ],
+)
+def test_parse_models_rejects_invalid_config(value):
+    with pytest.raises(typer.Exit):
+        _parse_models(value, TARGETS)

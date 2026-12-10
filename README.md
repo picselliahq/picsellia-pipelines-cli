@@ -393,6 +393,20 @@ inference_type = "OBJECT_DETECTION"
 - Values are checked before the Docker build: `deploy` stops on a missing image file, a non-PNG / JPEG image, or tags that are not a list of non-empty strings (duplicates and surrounding spaces are ignored).
 - `[metadata] description` stays the description of the pipeline itself: it is shown by the CLI but **not** sent to the model versions. `thumbnail` or `tags` written in `[metadata]` are ignored, with a warning.
 
+**Models** (optional): each target's `origin_name` is the model that holds the version. `deploy` reuses the model of that name in your organization, and creates it only if it does not exist. To give a created model a description and tags, add a `[[models]]` entry with the same name:
+
+```toml
+[[models]]
+name = "MyModel"                  # = origin_name of one or more targets
+description = "YOLOv8 detectors exported to ONNX"
+tags = ["yolov8", "detection"]    # model tags, separate from model version tags
+```
+
+- Applied **only when `deploy` creates the model** (during the pre-check, before the Docker build). An existing model is **never modified**, as it may be shared with other pipelines.
+- Without a `[[models]]` entry, a new model is created with its name only.
+- Checked before anything is created: each entry needs a `name` that matches a target `origin_name` (catches typos), names are unique, and only `name`, `description` and `tags` are allowed.
+- Framework, inference type and image are set on model versions, not on models.
+
 **Dataset constraints** (optional): declare which dataset versions the training expects, as named groups of aliases. Picsellia uses them to assign dataset versions when an experiment is created from the model version (Model version → Settings → Constraints).
 
 ```toml
