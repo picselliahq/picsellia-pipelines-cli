@@ -48,8 +48,9 @@ def deploy_training(
         4. Build & push Docker image (new version + "latest" or "test").
         5. Update model version with Docker details, default parameters and,
            when [dataset_constraints] is declared, its dataset version constraints.
-           description, thumbnail and tags declared on a target ([model_version] or
-           a [[model_versions]] row) are set on that model version (see README).
+           description, thumbnail, tags and labels declared on a target
+           ([model_version] or a [[model_versions]] row) are set on that model
+           version (see README).
         A model created by the deploy gets the description, tags and thumbnail
         of its [[models]] entry; an existing model is never modified.
 
@@ -210,7 +211,7 @@ def _normalize_model_target(
 ) -> dict:
     """Validate and normalize a model version target from config.
 
-    description / thumbnail / tags are copied only when the target declares them:
+    description / thumbnail / tags / labels are copied only when the target declares them:
     a missing key leaves the platform value untouched.
     """
     prefix = f"model_versions[{index}]" if index is not None else "model_version"
@@ -249,16 +250,18 @@ def _normalize_model_target(
         )
     if "tags" in target:
         normalized["tags"] = _parse_tags(target["tags"], f"{prefix}.tags")
+    if "labels" in target:
+        normalized["labels"] = _parse_labels(target["labels"], f"{prefix}.labels")
     return normalized
 
 
 # Optional per-target settings synced to the model version at deploy.
-_VERSION_SETTING_KEYS = ("description", "thumbnail", "tags")
+_VERSION_SETTING_KEYS = ("description", "thumbnail", "tags", "labels")
 
 
 def _warn_ignored_metadata_keys(metadata: dict) -> None:
     """Warn about model version settings put in [metadata], where they are ignored."""
-    ignored = [key for key in ("thumbnail", "tags") if key in metadata]
+    ignored = [key for key in ("thumbnail", "tags", "labels") if key in metadata]
     if ignored:
         kv(
             "Ignored",
@@ -421,6 +424,57 @@ def _parse_tags(value, field: str) -> list[str] | None:
         )
         raise typer.Exit(code=1)
     return list(dict.fromkeys(tag.strip() for tag in value))
+
+
+_LABELS_EXAMPLE = (
+    'e.g. labels = ["car", "person"] or labels = { "0" = "car", "1" = "person" }'
+)
+
+
+def _parse_labels(value, field: str) -> dict[str, str]:
+    """Validate a model version labelmap and return it as {"<index>": "<name>"}.
+
+    A list maps names to indexes from 0, in order; a table gives explicit indexes.
+
+    Raises:
+        typer.Exit: If the labelmap is empty, has an empty or duplicate name, or an
+            index that is not a non-negative integer.
+    """
+    if isinstance(value, list):
+        items = [(str(index), name) for index, name in enumerate(value)]
+    elif isinstance(value, dict):
+        items = list(value.items())
+    else:
+        typer.echo(
+            f"❌ Invalid {field}: expected a list or a table, {_LABELS_EXAMPLE}."
+        )
+        raise typer.Exit(code=1)
+    if not items:
+        typer.echo(
+            f"❌ Invalid {field}: the labelmap is empty. Remove the key to leave "
+            "the platform labels untouched."
+        )
+        raise typer.Exit(code=1)
+
+    labels: dict[str, str] = {}
+    for index, name in items:
+        if not (isinstance(index, str) and index.isdigit()):
+            typer.echo(
+                f"❌ Invalid {field}: index '{index}' is not a non-negative integer, "
+                f"{_LABELS_EXAMPLE}."
+            )
+            raise typer.Exit(code=1)
+        if not (isinstance(name, str) and name.strip()):
+            typer.echo(f"❌ Invalid {field}: label {index} must be a non-empty string.")
+            raise typer.Exit(code=1)
+        labels[str(int(index))] = name.strip()
+    if len(labels) != len(items):
+        typer.echo(f"❌ Invalid {field}: the same index is used twice.")
+        raise typer.Exit(code=1)
+    if len(set(labels.values())) != len(labels):
+        typer.echo(f"❌ Invalid {field}: each label name must be unique.")
+        raise typer.Exit(code=1)
+    return dict(sorted(labels.items(), key=lambda item: int(item[0])))
 
 
 def _get_or_create_tag(name: str, cache: dict[str, Tag], find, create) -> Tag:
@@ -640,7 +694,7 @@ def _ensure_model_versions_on_host(
     Args:
         client: Authenticated Picsellia client.
         model_targets: List of normalized targets from config. A target's optional
-            "description", "thumbnail" (Path) and "tags" are set on its version in
+            "description", "thumbnail" (Path), "tags" and "labels" are set on its version in
             the deploy phase only; a missing, None or empty value leaves the
             platform value untouched, except tags = [] which removes them all.
         default_parameters: Pipeline default hyperparameters (extracted once upstream).
@@ -668,6 +722,7 @@ def _ensure_model_versions_on_host(
         framework = Framework[target["framework"]]
         inference_type = InferenceType[target["inference_type"]]
         target_description = target.get("description")
+        target_labels = target.get("labels")
 
         model = _get_or_create_model(
             client,
@@ -690,6 +745,7 @@ def _ensure_model_versions_on_host(
                 docker_flags=docker_flags if apply_deployment else None,
                 base_parameters=base_parameters,
                 description=(target_description or None) if apply_deployment else None,
+                labels=target_labels if apply_deployment else None,
             )
 
         if not apply_deployment:
@@ -724,6 +780,7 @@ def _ensure_model_versions_on_host(
                 docker_flags=docker_flags,
                 base_parameters=base_parameters,
                 description=target_description or None,
+                labels=target_labels,
             )
 
         notes = _apply_version_settings(
@@ -734,6 +791,8 @@ def _ensure_model_versions_on_host(
             dataset_constraints=dataset_constraints,
             tag_cache=tag_cache,
         )
+        if target_labels is not None:
+            notes += f" — {len(target_labels)} labels"
         results.append(
             (
                 target_label,

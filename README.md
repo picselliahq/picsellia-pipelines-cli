@@ -363,7 +363,7 @@ inference_type = "OBJECT_DETECTION"
 
 `deploy` propagates Docker image/tag and default parameters to every listed model version.
 
-**Description, image and tags** (optional): declare `description`, `thumbnail` and `tags` on a target (`[model_version]` or a `[[model_versions]]` row), and `deploy` sets them on that model version. Each target has its own values; nothing is shared between targets.
+**Description, image, tags and labels** (optional): declare `description`, `thumbnail`, `tags` and `labels` on a target (`[model_version]` or a `[[model_versions]]` row), and `deploy` sets them on that model version. Each target has its own values; nothing is shared between targets.
 
 ```toml
 [[model_versions]]
@@ -378,8 +378,9 @@ Requirements, parameters, outputs...
 """
 thumbnail = "assets/thumbnail.png"
 tags = ["yolov8", "detection"]
+labels = ["car", "person", "bike"]   # → {"0": "car", "1": "person", "2": "bike"}
 
-[[model_versions]]          # no description, image or tags: left untouched
+[[model_versions]]          # no description, image, tags or labels: left untouched
 origin_name = "MyModel"
 name = "v2"
 framework = "ONNX"
@@ -387,11 +388,12 @@ inference_type = "OBJECT_DETECTION"
 ```
 
 - **`description`**: markdown is supported. It is **replaced at each deploy**, so edits made on the platform are overwritten.
-- **`thumbnail`**: path to a `.png`, `.jpg` or `.jpeg` file, relative to the pipeline folder. It is **uploaded again at each deploy**. The model itself has no image of its own: only model versions do.
+- **`thumbnail`**: path to a `.png`, `.jpg` or `.jpeg` file, relative to the pipeline folder. It is **uploaded again at each deploy**. For the image of the model itself, see **Models** below.
 - **`tags`**: `deploy` makes the tags of the model version **exactly** this list: missing tags are added (and created in the organization if needed), and tags that are not in the list are **removed**, including tags added on the platform. `tags = []` removes them all.
+- **`labels`**: the labelmap of the model version, in the order of the classes the model outputs. A list gives indexes from 0; use a table for other indexes: `labels = { "1" = "car", "2" = "person" }`. It is **replaced at each deploy**. An empty labelmap is refused, so it can never be wiped by mistake: remove the key to leave the platform labels untouched.
 - **Missing or empty** (`description = ""`, `thumbnail = ""`): `deploy` leaves the platform value untouched.
-- Values are checked before the Docker build: `deploy` stops on a missing image file, a non-PNG / JPEG image, or tags that are not a list of non-empty strings (duplicates and surrounding spaces are ignored).
-- `[metadata] description` stays the description of the pipeline itself: it is shown by the CLI but **not** sent to the model versions. `thumbnail` or `tags` written in `[metadata]` are ignored, with a warning.
+- Values are checked before the Docker build: `deploy` stops on a missing image file, a non-PNG / JPEG image, tags that are not a list of non-empty strings (duplicates and surrounding spaces are ignored), or labels with an empty or duplicate name or an index that is not a non-negative integer.
+- `[metadata] description` stays the description of the pipeline itself: it is shown by the CLI but **not** sent to the model versions. `thumbnail`, `tags` or `labels` written in `[metadata]` are ignored, with a warning.
 
 **Models** (optional): each target's `origin_name` is the model that holds the version. `deploy` reuses the model of that name in your organization, and creates it only if it does not exist. To give a created model a description, tags and an image, add a `[[models]]` entry with the same name:
 

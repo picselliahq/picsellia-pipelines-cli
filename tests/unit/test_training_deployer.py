@@ -13,6 +13,7 @@ from picsellia.types.enums import Framework, InferenceType, ObjectDataType
 from picsellia_pipelines_cli.commands.training.deployer import (
     _ensure_model_versions_on_host,
     _get_model_targets,
+    _parse_labels,
     _parse_models,
     _parse_tags,
     _resolve_thumbnail_path,
@@ -567,3 +568,98 @@ def test_existing_model_thumbnail_is_never_changed():
     model.connection._generate_object_name.assert_not_called()
     model.connection.upload_file.assert_not_called()
     model.connection.patch.assert_not_called()
+
+
+# ── Labels ───────────────────────────────────────────────────────────────────
+
+LABELS = {"0": "car", "1": "person"}
+
+
+def test_precheck_creates_missing_version_without_labels():
+    client, model, _mv = _make_client(version_exists=False)
+
+    _run(client, labels=LABELS, apply_deployment=False)
+
+    assert model.create_version.call_args.kwargs["labels"] is None
+
+
+def test_deploy_missing_version_creates_it_with_labels():
+    client, model, mv = _make_client(version_exists=False)
+
+    results = _run(client, labels=LABELS, apply_deployment=True)
+
+    assert model.create_version.call_args.kwargs["labels"] == LABELS
+    mv.update.assert_not_called()
+    assert "2 labels" in results[0][2]
+
+
+def test_deploy_existing_version_updates_labels():
+    client, _model, mv = _make_client(version_exists=True)
+
+    results = _run(client, labels=LABELS, apply_deployment=True)
+
+    assert mv.update.call_args.kwargs["labels"] == LABELS
+    assert "2 labels" in results[0][2]
+
+
+def test_deploy_without_labels_leaves_them_untouched():
+    client, _model, mv = _make_client(version_exists=True)
+
+    results = _run(client, apply_deployment=True)
+
+    assert mv.update.call_args.kwargs["labels"] is None
+    assert "labels" not in results[0][2]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (["car", " person "], {"0": "car", "1": "person"}),
+        ({"2": "dog", "1": "cat"}, {"1": "cat", "2": "dog"}),
+        ({"01": "cat"}, {"1": "cat"}),
+    ],
+)
+def test_parse_labels(value, expected):
+    assert _parse_labels(value, "model_version.labels") == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        [],
+        {},
+        "car",
+        ["car", ""],
+        ["car", 3],
+        ["car", "car"],
+        {"-1": "car"},
+        {"a": "car"},
+        {"1": "car", "01": "dog"},
+    ],
+)
+def test_parse_labels_rejects_invalid_values(value):
+    with pytest.raises(typer.Exit):
+        _parse_labels(value, "model_version.labels")
+
+
+def test_targets_read_own_labels(tmp_path):
+    cfg = _pipeline_cfg(
+        tmp_path,
+        {
+            "model_versions": [
+                {**TARGET, "labels": ["car", "person"]},
+                {**TARGET, "name": "v2"},
+            ]
+        },
+    )
+
+    v1, v2 = _get_model_targets(cfg)
+
+    assert v1["labels"] == LABELS
+    assert "labels" not in v2
+
+
+def test_warns_about_labels_left_in_metadata(capsys):
+    _warn_ignored_metadata_keys({"labels": ["car"]})
+
+    assert "[metadata] labels" in capsys.readouterr().out
