@@ -11,8 +11,10 @@ from picsellia.types.enums import Framework, InferenceType, ObjectDataType
 
 from picsellia_pipelines_cli.commands.training.deployer import (
     _ensure_model_versions_on_host,
+    _get_model_targets,
     _parse_tags,
     _resolve_thumbnail_path,
+    _warn_ignored_metadata_keys,
 )
 
 TARGET = {
@@ -44,24 +46,16 @@ def _make_client(*, version_exists: bool):
     return client, model, mv
 
 
-def _run(
-    client,
-    *,
-    description=None,
-    apply_deployment,
-    thumbnail_path=None,
-    tags=None,
-    targets=(TARGET,),
-):
+def _run(client, *, apply_deployment, targets=None, **settings):
+    """Deploy to `targets`, or to TARGET declaring `settings` (description, thumbnail, tags)."""
+    if targets is None:
+        targets = ({**TARGET, **settings},)
     return _ensure_model_versions_on_host(
         client=client,
         model_targets=list(targets),
         default_parameters={"epochs": 3},
         image_name="registry/image" if apply_deployment else None,
         image_tag="1.0.0" if apply_deployment else None,
-        description=description,
-        thumbnail_path=thumbnail_path,
-        tags=tags,
         apply_deployment=apply_deployment,
     )
 
@@ -149,7 +143,7 @@ def _assert_thumbnail_set(mv):
 def test_deploy_existing_version_uploads_thumbnail():
     client, _model, mv = _make_client(version_exists=True)
 
-    results = _run(client, apply_deployment=True, thumbnail_path=THUMBNAIL)
+    results = _run(client, apply_deployment=True, thumbnail=THUMBNAIL)
 
     _assert_thumbnail_set(mv)
     assert mv.update.call_count == 2  # deploy update, then thumbnail
@@ -159,7 +153,7 @@ def test_deploy_existing_version_uploads_thumbnail():
 def test_deploy_missing_version_uploads_thumbnail_after_create():
     client, model, mv = _make_client(version_exists=False)
 
-    _run(client, apply_deployment=True, thumbnail_path=THUMBNAIL)
+    _run(client, apply_deployment=True, thumbnail=THUMBNAIL)
 
     model.create_version.assert_called_once()
     _assert_thumbnail_set(mv)
@@ -170,7 +164,7 @@ def test_deploy_missing_version_uploads_thumbnail_after_create():
 def test_precheck_never_uploads_thumbnail(version_exists):
     client, _model, mv = _make_client(version_exists=version_exists)
 
-    _run(client, apply_deployment=False, thumbnail_path=THUMBNAIL)
+    _run(client, apply_deployment=False, thumbnail=THUMBNAIL)
 
     mv.connection.upload_file.assert_not_called()
     mv.update.assert_not_called()
@@ -179,23 +173,15 @@ def test_precheck_never_uploads_thumbnail(version_exists):
 def test_deploy_without_thumbnail_leaves_image_untouched():
     client, _model, mv = _make_client(version_exists=True)
 
-    _run(client, apply_deployment=True, thumbnail_path=None)
+    _run(client, apply_deployment=True, thumbnail=None)
 
     mv.connection.upload_file.assert_not_called()
     assert "thumb_object_name" not in mv.update.call_args.kwargs
 
 
-def _cfg(tmp_path, thumbnail):
-    metadata = {} if thumbnail is None else {"thumbnail": thumbnail}
-    return SimpleNamespace(
-        pipeline_dir=tmp_path,
-        get=lambda section, key: {"metadata": metadata}.get(section, {}).get(key),
-    )
-
-
 @pytest.mark.parametrize("value", [None, ""])
 def test_resolve_thumbnail_not_declared(tmp_path, value):
-    assert _resolve_thumbnail_path(_cfg(tmp_path, value)) is None
+    assert _resolve_thumbnail_path(value, tmp_path, "thumbnail") is None
 
 
 def test_resolve_thumbnail_relative_to_pipeline_dir(tmp_path):
@@ -203,19 +189,19 @@ def test_resolve_thumbnail_relative_to_pipeline_dir(tmp_path):
     image.parent.mkdir()
     image.write_bytes(b"png")
 
-    assert _resolve_thumbnail_path(_cfg(tmp_path, "assets/thumb.PNG")) == image
+    assert _resolve_thumbnail_path("assets/thumb.PNG", tmp_path, "thumbnail") == image
 
 
 def test_resolve_thumbnail_missing_file_fails(tmp_path):
     with pytest.raises(typer.Exit):
-        _resolve_thumbnail_path(_cfg(tmp_path, "missing.png"))
+        _resolve_thumbnail_path("missing.png", tmp_path, "thumbnail")
 
 
 def test_resolve_thumbnail_rejects_non_image(tmp_path):
     (tmp_path / "thumb.gif").write_bytes(b"gif")
 
     with pytest.raises(typer.Exit):
-        _resolve_thumbnail_path(_cfg(tmp_path, "thumb.gif"))
+        _resolve_thumbnail_path("thumb.gif", tmp_path, "thumbnail")
 
 
 # ── Tags ─────────────────────────────────────────────────────────────────────
@@ -307,9 +293,10 @@ def test_precheck_never_touches_tags():
 
 def test_deploy_tags_are_resolved_once_for_several_targets():
     client, _model, _mv = _client_with_tags(current=[], known=["shared"])
-    second = {**TARGET, "name": "v2"}
+    first = {**TARGET, "tags": ["shared"]}
+    second = {**TARGET, "name": "v2", "tags": ["shared"]}
 
-    _run(client, apply_deployment=True, tags=["shared"], targets=(TARGET, second))
+    _run(client, apply_deployment=True, targets=(first, second))
 
     client.find_model_version_tag.assert_called_once_with("shared")
 
@@ -323,12 +310,104 @@ def test_deploy_tags_are_resolved_once_for_several_targets():
     ],
 )
 def test_parse_tags(value, expected):
-    cfg = SimpleNamespace(get=lambda section, key: value)
-    assert _parse_tags(cfg) == expected
+    assert _parse_tags(value, "tags") == expected
 
 
 @pytest.mark.parametrize("value", ["yolov8", ["ok", 3], ["ok", "  "]])
 def test_parse_tags_rejects_invalid_values(value):
-    cfg = SimpleNamespace(get=lambda section, key: value)
     with pytest.raises(typer.Exit):
-        _parse_tags(cfg)
+        _parse_tags(value, "tags")
+
+
+# ── Per-target settings ──────────────────────────────────────────────────────
+
+
+def _pipeline_cfg(tmp_path, config):
+    return SimpleNamespace(pipeline_dir=tmp_path, config=config)
+
+
+def test_targets_read_own_settings(tmp_path):
+    (tmp_path / "v1.png").write_bytes(b"png")
+    cfg = _pipeline_cfg(
+        tmp_path,
+        {
+            "model_versions": [
+                {
+                    **TARGET,
+                    "description": "Only v1",
+                    "thumbnail": "v1.png",
+                    "tags": ["prod", "prod"],
+                },
+                {**TARGET, "name": "v2"},
+            ]
+        },
+    )
+
+    v1, v2 = _get_model_targets(cfg)
+
+    assert v1["description"] == "Only v1"
+    assert v1["thumbnail"] == tmp_path / "v1.png"
+    assert v1["tags"] == ["prod"]
+    assert not {"description", "thumbnail", "tags"} & v2.keys()
+
+
+def test_single_target_reads_own_settings(tmp_path):
+    cfg = _pipeline_cfg(tmp_path, {"model_version": {**TARGET, "tags": []}})
+
+    (target,) = _get_model_targets(cfg)
+
+    assert target["tags"] == []
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [{"tags": "prod"}, {"thumbnail": "missing.png"}, {"description": 3}],
+)
+def test_targets_reject_invalid_own_settings(tmp_path, bad):
+    cfg = _pipeline_cfg(tmp_path, {"model_versions": [{**TARGET, **bad}]})
+
+    with pytest.raises(typer.Exit):
+        _get_model_targets(cfg)
+
+
+def test_model_version_with_only_settings_needs_origin_and_name(tmp_path):
+    cfg = _pipeline_cfg(tmp_path, {"model_version": {"tags": ["prod"]}})
+
+    with pytest.raises(typer.Exit):
+        _get_model_targets(cfg)
+
+
+def test_settings_only_apply_to_the_target_declaring_them():
+    client, model, _mv = _client_with_tags(current=["a"], known=["own"])
+    v1_mv, v2_mv = MagicMock(name="v1"), MagicMock(name="v2")
+    for mv in (v1_mv, v2_mv):
+        mv.framework, mv.type = Framework.ONNX, InferenceType.OBJECT_DETECTION
+        mv.get_tags.return_value = [_tag("a")]
+    model.get_version.side_effect = lambda version: {"v1": v1_mv, "v2": v2_mv}[version]
+    v1 = {**TARGET, "description": "Own", "thumbnail": THUMBNAIL, "tags": ["own"]}
+    v2 = {**TARGET, "name": "v2"}
+
+    _run(client, apply_deployment=True, targets=(v1, v2))
+
+    assert v1_mv.update.call_args_list[0].kwargs["description"] == "Own"
+    v1_mv.connection.upload_file.assert_called_once()
+    assert _names(v1_mv.add_tags.call_args) == ["own"]
+    assert v2_mv.update.call_args.kwargs["description"] is None
+    v2_mv.connection.upload_file.assert_not_called()
+    v2_mv.get_tags.assert_not_called()
+
+
+def test_warns_about_settings_left_in_metadata(capsys):
+    _warn_ignored_metadata_keys(
+        {"description": "Pipeline", "thumbnail": "a.png", "tags": ["x"]}
+    )
+
+    out = capsys.readouterr().out
+    assert "[metadata] thumbnail, tags" in out
+    assert "description" not in out
+
+
+def test_no_warning_for_metadata_description_only(capsys):
+    _warn_ignored_metadata_keys({"description": "Pipeline", "name": "p"})
+
+    assert capsys.readouterr().out == ""

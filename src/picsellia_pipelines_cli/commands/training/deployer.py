@@ -47,9 +47,8 @@ def deploy_training(
         4. Build & push Docker image (new version + "latest" or "test").
         5. Update model version with Docker details, default parameters and,
            when [dataset_constraints] is declared, its dataset version constraints.
-           [metadata] description is set on each model version (replaced at each deploy).
-           [metadata] thumbnail, when declared, is uploaded as each version's image.
-           [metadata] tags, when declared, become exactly the tags of each version.
+           description, thumbnail and tags declared on a target ([model_version] or
+           a [[model_versions]] row) are set on that model version (see README).
 
     Args:
         pipeline_name: The name of the pipeline project to deploy.
@@ -72,14 +71,7 @@ def deploy_training(
     section("🧩 Pipeline")
     kv("Type", pipeline_config.get("metadata", "type"))
     kv("Description", pipeline_config.get("metadata", "description"))
-    # Validate before building the image so a missing file fails fast.
-    thumbnail_path = _resolve_thumbnail_path(pipeline_config)
-    kv("Thumbnail", str(thumbnail_path) if thumbnail_path else "not declared")
-    tags = _parse_tags(pipeline_config)
-    if tags is None:
-        kv("Tags", "not declared — left unchanged on the platform")
-    else:
-        kv("Tags", ", ".join(tags) if tags else "none — existing tags will be removed")
+    _warn_ignored_metadata_keys(pipeline_config.config.get("metadata") or {})
 
     prompt_docker_image_if_missing(pipeline_config=pipeline_config)
     new_version = bump_pipeline_version(pipeline_config=pipeline_config, bump=bump)
@@ -92,10 +84,12 @@ def deploy_training(
     section("Model targets")
     kv("Count", str(len(model_targets)))
     for idx, target in enumerate(model_targets, start=1):
+        declared = [key for key in _VERSION_SETTING_KEYS if key in target]
         kv(
             f"Target {idx}",
             f"{target['origin_name']}:{target['name']} "
-            f"[{target['framework']}/{target['inference_type']}]",
+            f"[{target['framework']}/{target['inference_type']}]"
+            + (f" — sets {', '.join(declared)}" if declared else ""),
         )
 
     # Validate before building the image so a config error fails fast.
@@ -160,9 +154,6 @@ def deploy_training(
             image_name=image_name,
             image_tag=pipeline_config.get("docker", "image_tag"),
             dataset_constraints=dataset_constraints,
-            description=pipeline_config.get("metadata", "description"),
-            thumbnail_path=thumbnail_path,
-            tags=tags,
             apply_deployment=True,
         )
         _log_model_version_results(deploy_results, title="Deploy results")
@@ -195,12 +186,18 @@ def deploy_training(
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def _normalize_model_target(target: dict, index: int | None = None) -> dict:
-    """Validate and normalize a model version target from config."""
+def _normalize_model_target(
+    target: dict, index: int | None = None, pipeline_dir: Path | None = None
+) -> dict:
+    """Validate and normalize a model version target from config.
+
+    description / thumbnail / tags are copied only when the target declares them:
+    a missing key leaves the platform value untouched.
+    """
+    prefix = f"model_versions[{index}]" if index is not None else "model_version"
     origin_name = target.get("origin_name")
     version_name = target.get("name")
     if not origin_name or not version_name:
-        prefix = f"model_versions[{index}]" if index is not None else "model_version"
         typer.echo(
             "Missing model configuration.\n"
             f"Please provide '{prefix}.origin_name' and '{prefix}.name'."
@@ -217,16 +214,43 @@ def _normalize_model_target(target: dict, index: int | None = None) -> dict:
         enum_cls=InferenceType,
         field_name="inference_type",
     )
-    return {
+    normalized = {
         "origin_name": origin_name,
         "name": version_name,
         "framework": framework,
         "inference_type": inference_type,
     }
+    if "description" in target:
+        normalized["description"] = _parse_description(
+            target["description"], f"{prefix}.description"
+        )
+    if "thumbnail" in target:
+        normalized["thumbnail"] = _resolve_thumbnail_path(
+            target["thumbnail"], pipeline_dir or Path.cwd(), f"{prefix}.thumbnail"
+        )
+    if "tags" in target:
+        normalized["tags"] = _parse_tags(target["tags"], f"{prefix}.tags")
+    return normalized
+
+
+# Optional per-target settings synced to the model version at deploy.
+_VERSION_SETTING_KEYS = ("description", "thumbnail", "tags")
+
+
+def _warn_ignored_metadata_keys(metadata: dict) -> None:
+    """Warn about model version settings put in [metadata], where they are ignored."""
+    ignored = [key for key in ("thumbnail", "tags") if key in metadata]
+    if ignored:
+        kv(
+            "Ignored",
+            f"[metadata] {', '.join(ignored)} — declare them on [model_version] "
+            "or on each [[model_versions]] row",
+            level="warn",
+        )
 
 
 _MODEL_VERSION_DEPLOY_KEYS = frozenset(
-    {"origin_name", "name", "framework", "inference_type"}
+    {"origin_name", "name", "framework", "inference_type", *_VERSION_SETTING_KEYS}
 )
 
 
@@ -287,11 +311,15 @@ def _get_model_targets(cfg: PipelineConfig) -> list[dict]:
             if not isinstance(target, dict):
                 typer.echo(f"❌ Invalid model_versions[{i}] entry.")
                 raise typer.Exit(code=1)
-            normalized_targets.append(_normalize_model_target(target=target, index=i))
+            normalized_targets.append(
+                _normalize_model_target(
+                    target=target, index=i, pipeline_dir=cfg.pipeline_dir
+                )
+            )
         return _dedupe_model_targets(normalized_targets)
 
     if has_single:
-        return [_normalize_model_target(target=single)]
+        return [_normalize_model_target(target=single, pipeline_dir=cfg.pipeline_dir)]
 
     typer.echo(
         "Missing model configuration.\n"
@@ -305,26 +333,42 @@ def _get_model_targets(cfg: PipelineConfig) -> list[dict]:
 _THUMBNAIL_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg"})
 
 
-def _resolve_thumbnail_path(cfg: PipelineConfig) -> Path | None:
-    """Resolve [metadata] thumbnail, relative to the pipeline directory.
+def _parse_description(value, field: str) -> str | None:
+    """Validate a description value. None or empty means "leave untouched".
 
-    Returns None when the key is missing or empty.
+    Raises:
+        typer.Exit: If the value is not a string.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        typer.echo(f"❌ Invalid {field}: expected a string.")
+        raise typer.Exit(code=1)
+    return value or None
+
+
+def _resolve_thumbnail_path(value, pipeline_dir: Path, field: str) -> Path | None:
+    """Resolve a thumbnail path, relative to the pipeline directory.
+
+    Returns None when the value is missing or empty.
 
     Raises:
         typer.Exit: If the file does not exist or is not a PNG / JPEG image.
     """
-    value = cfg.get("metadata", "thumbnail")
     if not value:
         return None
+    if not isinstance(value, str):
+        typer.echo(f"❌ Invalid {field}: expected a file path.")
+        raise typer.Exit(code=1)
     path = Path(value).expanduser()
     if not path.is_absolute():
-        path = cfg.pipeline_dir / path
+        path = pipeline_dir / path
     if not path.is_file():
-        typer.echo(f"❌ Thumbnail not found: {path} (from [metadata] thumbnail).")
+        typer.echo(f"❌ Thumbnail not found: {path} (from {field}).")
         raise typer.Exit(code=1)
     if path.suffix.lower() not in _THUMBNAIL_EXTENSIONS:
         typer.echo(
-            f"❌ Invalid thumbnail '{path.name}': expected a .png, .jpg or .jpeg image."
+            f"❌ Invalid {field} '{path.name}': expected a .png, .jpg or .jpeg image."
         )
         raise typer.Exit(code=1)
     return path
@@ -339,22 +383,21 @@ def _set_model_version_thumbnail(mv: ModelVersion, path: Path) -> None:
     mv.update(thumb_object_name=object_name)
 
 
-def _parse_tags(cfg: PipelineConfig) -> list[str] | None:
-    """Read [metadata] tags as a list of unique, non-empty tag names.
+def _parse_tags(value, field: str) -> list[str] | None:
+    """Validate tags as a list of unique, non-empty tag names.
 
-    Returns None when the key is missing, so the platform tags are left untouched.
+    Returns None when the value is missing, so the platform tags are left untouched.
 
     Raises:
         typer.Exit: If tags is not a list of non-empty strings.
     """
-    value = cfg.get("metadata", "tags")
     if value is None:
         return None
     if not isinstance(value, list) or not all(
         isinstance(tag, str) and tag.strip() for tag in value
     ):
         typer.echo(
-            "❌ Invalid [metadata] tags: expected a list of non-empty strings, "
+            f"❌ Invalid {field}: expected a list of non-empty strings, "
             'e.g. tags = ["yolov8", "detection"].'
         )
         raise typer.Exit(code=1)
@@ -443,9 +486,6 @@ def _ensure_model_versions_on_host(
     image_name: str | None = None,
     image_tag: str | None = None,
     dataset_constraints: dict | None = None,
-    description: str | None = None,
-    thumbnail_path: Path | None = None,
-    tags: list[str] | None = None,
     *,
     apply_deployment: bool = False,
 ) -> list[ModelVersionDeployResult]:
@@ -453,20 +493,15 @@ def _ensure_model_versions_on_host(
 
     Args:
         client: Authenticated Picsellia client.
-        model_targets: List of normalized targets from config.
+        model_targets: List of normalized targets from config. A target's optional
+            "description", "thumbnail" (Path) and "tags" are set on its version in
+            the deploy phase only; a missing, None or empty value leaves the
+            platform value untouched, except tags = [] which removes them all.
         default_parameters: Pipeline default hyperparameters (extracted once upstream).
         image_name: Docker image name to attach (deploy phase only).
         image_tag: Docker tag to attach (deploy phase only).
         dataset_constraints: Dataset version constraints payload to set on each
             version (deploy phase only). None leaves the platform value untouched.
-        description: Description to set on each version (deploy phase only). None
-            or empty leaves the platform value untouched. Every target receives the
-            same description.
-        thumbnail_path: Image uploaded as each version's thumbnail (deploy phase
-            only). None leaves the platform image untouched.
-        tags: Tag names each version must have exactly (deploy phase only): missing
-            tags are created/attached, others are detached. None leaves the
-            platform tags untouched; [] removes them all.
         apply_deployment: When False, only verify/create resources without updating
             existing versions. When True, push docker image + parameters to each target.
 
@@ -482,6 +517,7 @@ def _ensure_model_versions_on_host(
         target_label = f"{target['origin_name']}:{target['name']}"
         framework = Framework[target["framework"]]
         inference_type = InferenceType[target["inference_type"]]
+        target_description = target.get("description")
 
         try:
             model = client.get_model(name=target["origin_name"])
@@ -501,7 +537,7 @@ def _ensure_model_versions_on_host(
                 docker_tag=image_tag if apply_deployment else None,
                 docker_flags=docker_flags if apply_deployment else None,
                 base_parameters=base_parameters,
-                description=(description or None) if apply_deployment else None,
+                description=(target_description or None) if apply_deployment else None,
             )
 
         if not apply_deployment:
@@ -535,14 +571,14 @@ def _ensure_model_versions_on_host(
                 docker_tag=image_tag,
                 docker_flags=docker_flags,
                 base_parameters=base_parameters,
-                description=description or None,
+                description=target_description or None,
             )
 
         notes = _apply_version_settings(
             client,
             mv,
-            thumbnail_path=thumbnail_path,
-            tags=tags,
+            thumbnail_path=target.get("thumbnail"),
+            tags=target.get("tags"),
             dataset_constraints=dataset_constraints,
             tag_cache=tag_cache,
         )

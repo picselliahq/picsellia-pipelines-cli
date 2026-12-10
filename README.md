@@ -363,42 +363,35 @@ inference_type = "OBJECT_DETECTION"
 
 `deploy` propagates Docker image/tag and default parameters to every listed model version.
 
-**Description:** `deploy` also sets `[metadata] description` from `config.toml` as the description of every listed model version (all targets get the same text). Markdown is supported, so you can document requirements, parameters and outputs there.
+**Description, image and tags** (optional): declare `description`, `thumbnail` and `tags` on a target (`[model_version]` or a `[[model_versions]]` row), and `deploy` sets them on that model version. Each target has its own values; nothing is shared between targets.
 
 ```toml
-[metadata]
+[[model_versions]]
+origin_name = "MyModel"
+name = "v1"
+framework = "ONNX"
+inference_type = "OBJECT_DETECTION"
 description = """
 # My training pipeline
 
 Requirements, parameters, outputs...
 """
-```
-
-- The description is **replaced at each deploy**: edits made on the platform are overwritten by the next `deploy`.
-- When `description` is missing or empty, `deploy` leaves the description set on the platform untouched.
-
-**Image** (optional): `[metadata] thumbnail` is a path to a `.png`, `.jpg` or `.jpeg` file, relative to the pipeline folder. `deploy` uploads it as the image of every listed model version. The model itself has no image of its own: only model versions do.
-
-```toml
-[metadata]
 thumbnail = "assets/thumbnail.png"
-```
-
-- The image is **uploaded again at each deploy** and replaces the one set on the platform.
-- When `thumbnail` is missing or empty, `deploy` leaves the image set on the platform untouched.
-- The file is checked before the Docker build: `deploy` stops if it does not exist or is not a PNG / JPEG.
-
-**Tags** (optional): `[metadata] tags` is the list of tags every listed model version must have.
-
-```toml
-[metadata]
 tags = ["yolov8", "detection"]
+
+[[model_versions]]          # no description, image or tags: left untouched
+origin_name = "MyModel"
+name = "v2"
+framework = "ONNX"
+inference_type = "OBJECT_DETECTION"
 ```
 
-- `deploy` makes the tags of each model version **exactly** this list: missing tags are added (and created in the organization if needed), and tags that are not in the list are **removed**, including tags added on the platform.
-- `tags = []` removes all the tags of the listed model versions.
-- When `tags` is absent, `deploy` leaves the tags set on the platform untouched.
-- The list is checked before the Docker build: it must contain non-empty strings (duplicates and surrounding spaces are ignored).
+- **`description`**: markdown is supported. It is **replaced at each deploy**, so edits made on the platform are overwritten.
+- **`thumbnail`**: path to a `.png`, `.jpg` or `.jpeg` file, relative to the pipeline folder. It is **uploaded again at each deploy**. The model itself has no image of its own: only model versions do.
+- **`tags`**: `deploy` makes the tags of the model version **exactly** this list: missing tags are added (and created in the organization if needed), and tags that are not in the list are **removed**, including tags added on the platform. `tags = []` removes them all.
+- **Missing or empty** (`description = ""`, `thumbnail = ""`): `deploy` leaves the platform value untouched.
+- Values are checked before the Docker build: `deploy` stops on a missing image file, a non-PNG / JPEG image, or tags that are not a list of non-empty strings (duplicates and surrounding spaces are ignored).
+- `[metadata] description` stays the description of the pipeline itself: it is shown by the CLI but **not** sent to the model versions. `thumbnail` or `tags` written in `[metadata]` are ignored, with a warning.
 
 **Dataset constraints** (optional): declare which dataset versions the training expects, as named groups of aliases. Picsellia uses them to assign dataset versions when an experiment is created from the model version (Model version → Settings → Constraints).
 
