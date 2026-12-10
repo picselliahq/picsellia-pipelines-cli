@@ -1,7 +1,9 @@
+from pathlib import Path
+
 import typer
-from picsellia import Client
+from picsellia import Client, ModelVersion
 from picsellia.exceptions import ResourceNotFoundError
-from picsellia.types.enums import Framework, InferenceType
+from picsellia.types.enums import Framework, InferenceType, ObjectDataType
 
 from picsellia_pipelines_cli.utils.dataset_constraints import (
     apply_dataset_constraints,
@@ -46,6 +48,7 @@ def deploy_training(
         5. Update model version with Docker details, default parameters and,
            when [dataset_constraints] is declared, its dataset version constraints.
            [metadata] description is set on each model version (replaced at each deploy).
+           [metadata] thumbnail, when declared, is uploaded as each version's image.
 
     Args:
         pipeline_name: The name of the pipeline project to deploy.
@@ -68,6 +71,9 @@ def deploy_training(
     section("🧩 Pipeline")
     kv("Type", pipeline_config.get("metadata", "type"))
     kv("Description", pipeline_config.get("metadata", "description"))
+    # Validate before building the image so a missing file fails fast.
+    thumbnail_path = _resolve_thumbnail_path(pipeline_config)
+    kv("Thumbnail", str(thumbnail_path) if thumbnail_path else "not declared")
 
     prompt_docker_image_if_missing(pipeline_config=pipeline_config)
     new_version = bump_pipeline_version(pipeline_config=pipeline_config, bump=bump)
@@ -149,6 +155,7 @@ def deploy_training(
             image_tag=pipeline_config.get("docker", "image_tag"),
             dataset_constraints=dataset_constraints,
             description=pipeline_config.get("metadata", "description"),
+            thumbnail_path=thumbnail_path,
             apply_deployment=True,
         )
         _log_model_version_results(deploy_results, title="Deploy results")
@@ -288,6 +295,43 @@ def _get_model_targets(cfg: PipelineConfig) -> list[dict]:
     raise typer.Exit(code=1)
 
 
+_THUMBNAIL_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg"})
+
+
+def _resolve_thumbnail_path(cfg: PipelineConfig) -> Path | None:
+    """Resolve [metadata] thumbnail, relative to the pipeline directory.
+
+    Returns None when the key is missing or empty.
+
+    Raises:
+        typer.Exit: If the file does not exist or is not a PNG / JPEG image.
+    """
+    value = cfg.get("metadata", "thumbnail")
+    if not value:
+        return None
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = cfg.pipeline_dir / path
+    if not path.is_file():
+        typer.echo(f"❌ Thumbnail not found: {path} (from [metadata] thumbnail).")
+        raise typer.Exit(code=1)
+    if path.suffix.lower() not in _THUMBNAIL_EXTENSIONS:
+        typer.echo(
+            f"❌ Invalid thumbnail '{path.name}': expected a .png, .jpg or .jpeg image."
+        )
+        raise typer.Exit(code=1)
+    return path
+
+
+def _set_model_version_thumbnail(mv: ModelVersion, path: Path) -> None:
+    """Upload an image and set it as the model version thumbnail."""
+    object_name = mv.connection.generate_model_version_object_name(
+        path.name, ObjectDataType.MODEL_THUMB, mv.id
+    )
+    mv.connection.upload_file(object_name, path)
+    mv.update(thumb_object_name=object_name)
+
+
 def _log_model_version_results(
     results: list[ModelVersionDeployResult], *, title: str
 ) -> None:
@@ -312,6 +356,7 @@ def _ensure_model_versions_on_host(
     image_tag: str | None = None,
     dataset_constraints: dict | None = None,
     description: str | None = None,
+    thumbnail_path: Path | None = None,
     *,
     apply_deployment: bool = False,
 ) -> list[ModelVersionDeployResult]:
@@ -328,6 +373,8 @@ def _ensure_model_versions_on_host(
         description: Description to set on each version (deploy phase only). None
             or empty leaves the platform value untouched. Every target receives the
             same description.
+        thumbnail_path: Image uploaded as each version's thumbnail (deploy phase
+            only). None leaves the platform image untouched.
         apply_deployment: When False, only verify/create resources without updating
             existing versions. When True, push docker image + parameters to each target.
 
@@ -398,6 +445,11 @@ def _ensure_model_versions_on_host(
                 description=description or None,
             )
 
+        thumbnail_note = ""
+        if thumbnail_path is not None:
+            _set_model_version_thumbnail(mv, thumbnail_path)
+            thumbnail_note = " — thumbnail"
+
         constraints_note = ""
         if dataset_constraints is not None:
             apply_dataset_constraints(mv, dataset_constraints)
@@ -412,7 +464,7 @@ def _ensure_model_versions_on_host(
                     target_label,
                     "Updated",
                     f"{target['framework']}/{target['inference_type']} — {docker_ref}"
-                    f"{constraints_note}",
+                    f"{thumbnail_note}{constraints_note}",
                 )
             )
         else:
@@ -421,7 +473,7 @@ def _ensure_model_versions_on_host(
                     target_label,
                     "Created",
                     f"{target['framework']}/{target['inference_type']} — {docker_ref}"
-                    f"{constraints_note}",
+                    f"{thumbnail_note}{constraints_note}",
                 )
             )
 

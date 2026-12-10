@@ -1,13 +1,17 @@
 """Unit tests for the training deployer (no network: the Picsellia client is mocked)."""
 
-from unittest.mock import MagicMock
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, call
 
 import pytest
+import typer
 from picsellia.exceptions import ResourceNotFoundError
-from picsellia.types.enums import Framework, InferenceType
+from picsellia.types.enums import Framework, InferenceType, ObjectDataType
 
 from picsellia_pipelines_cli.commands.training.deployer import (
     _ensure_model_versions_on_host,
+    _resolve_thumbnail_path,
 )
 
 TARGET = {
@@ -24,6 +28,8 @@ def _make_client(*, version_exists: bool):
     mv = MagicMock(name="model_version")
     mv.framework = Framework.ONNX
     mv.type = InferenceType.OBJECT_DETECTION
+    mv.id = "mv-id"
+    mv.connection.generate_model_version_object_name.return_value = "obj/thumb.png"
 
     model = MagicMock(name="model")
     if version_exists:
@@ -37,7 +43,7 @@ def _make_client(*, version_exists: bool):
     return client, model, mv
 
 
-def _run(client, *, description, apply_deployment):
+def _run(client, *, description=None, apply_deployment, thumbnail_path=None):
     return _ensure_model_versions_on_host(
         client=client,
         model_targets=[TARGET],
@@ -45,6 +51,7 @@ def _run(client, *, description, apply_deployment):
         image_name="registry/image" if apply_deployment else None,
         image_tag="1.0.0" if apply_deployment else None,
         description=description,
+        thumbnail_path=thumbnail_path,
         apply_deployment=apply_deployment,
     )
 
@@ -114,3 +121,88 @@ def test_deploy_missing_version_empty_description_sends_none(description):
     _run(client, description=description, apply_deployment=True)
 
     assert model.create_version.call_args.kwargs["description"] is None
+
+
+# ── Thumbnail ────────────────────────────────────────────────────────────────
+
+THUMBNAIL = Path("/pipeline/thumbnail.png")
+
+
+def _assert_thumbnail_set(mv):
+    mv.connection.generate_model_version_object_name.assert_called_once_with(
+        "thumbnail.png", ObjectDataType.MODEL_THUMB, "mv-id"
+    )
+    mv.connection.upload_file.assert_called_once_with("obj/thumb.png", THUMBNAIL)
+    assert mv.update.call_args_list[-1] == call(thumb_object_name="obj/thumb.png")
+
+
+def test_deploy_existing_version_uploads_thumbnail():
+    client, _model, mv = _make_client(version_exists=True)
+
+    results = _run(client, apply_deployment=True, thumbnail_path=THUMBNAIL)
+
+    _assert_thumbnail_set(mv)
+    assert mv.update.call_count == 2  # deploy update, then thumbnail
+    assert "thumbnail" in results[0][2]
+
+
+def test_deploy_missing_version_uploads_thumbnail_after_create():
+    client, model, mv = _make_client(version_exists=False)
+
+    _run(client, apply_deployment=True, thumbnail_path=THUMBNAIL)
+
+    model.create_version.assert_called_once()
+    _assert_thumbnail_set(mv)
+    assert mv.update.call_count == 1
+
+
+@pytest.mark.parametrize("version_exists", [True, False])
+def test_precheck_never_uploads_thumbnail(version_exists):
+    client, _model, mv = _make_client(version_exists=version_exists)
+
+    _run(client, apply_deployment=False, thumbnail_path=THUMBNAIL)
+
+    mv.connection.upload_file.assert_not_called()
+    mv.update.assert_not_called()
+
+
+def test_deploy_without_thumbnail_leaves_image_untouched():
+    client, _model, mv = _make_client(version_exists=True)
+
+    _run(client, apply_deployment=True, thumbnail_path=None)
+
+    mv.connection.upload_file.assert_not_called()
+    assert "thumb_object_name" not in mv.update.call_args.kwargs
+
+
+def _cfg(tmp_path, thumbnail):
+    metadata = {} if thumbnail is None else {"thumbnail": thumbnail}
+    return SimpleNamespace(
+        pipeline_dir=tmp_path,
+        get=lambda section, key: {"metadata": metadata}.get(section, {}).get(key),
+    )
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_resolve_thumbnail_not_declared(tmp_path, value):
+    assert _resolve_thumbnail_path(_cfg(tmp_path, value)) is None
+
+
+def test_resolve_thumbnail_relative_to_pipeline_dir(tmp_path):
+    image = tmp_path / "assets" / "thumb.PNG"
+    image.parent.mkdir()
+    image.write_bytes(b"png")
+
+    assert _resolve_thumbnail_path(_cfg(tmp_path, "assets/thumb.PNG")) == image
+
+
+def test_resolve_thumbnail_missing_file_fails(tmp_path):
+    with pytest.raises(typer.Exit):
+        _resolve_thumbnail_path(_cfg(tmp_path, "missing.png"))
+
+
+def test_resolve_thumbnail_rejects_non_image(tmp_path):
+    (tmp_path / "thumb.gif").write_bytes(b"gif")
+
+    with pytest.raises(typer.Exit):
+        _resolve_thumbnail_path(_cfg(tmp_path, "thumb.gif"))

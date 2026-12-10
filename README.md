@@ -377,6 +377,17 @@ Requirements, parameters, outputs...
 - The description is **replaced at each deploy**: edits made on the platform are overwritten by the next `deploy`.
 - When `description` is missing or empty, `deploy` leaves the description set on the platform untouched.
 
+**Image** (optional): `[metadata] thumbnail` is a path to a `.png`, `.jpg` or `.jpeg` file, relative to the pipeline folder. `deploy` uploads it as the image of every listed model version. The model itself has no image of its own: only model versions do.
+
+```toml
+[metadata]
+thumbnail = "assets/thumbnail.png"
+```
+
+- The image is **uploaded again at each deploy** and replaces the one set on the platform.
+- When `thumbnail` is missing or empty, `deploy` leaves the image set on the platform untouched.
+- The file is checked before the Docker build: `deploy` stops if it does not exist or is not a PNG / JPEG.
+
 **Dataset constraints** (optional): declare which dataset versions the training expects, as named groups of aliases. Picsellia uses them to assign dataset versions when an experiment is created from the model version (Model version → Settings → Constraints).
 
 ```toml
