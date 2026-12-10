@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import typer
@@ -49,8 +50,8 @@ def deploy_training(
            when [dataset_constraints] is declared, its dataset version constraints.
            description, thumbnail and tags declared on a target ([model_version] or
            a [[model_versions]] row) are set on that model version (see README).
-        A model created by the deploy gets the description and tags of its
-        [[models]] entry; an existing model is never modified.
+        A model created by the deploy gets the description, tags and thumbnail
+        of its [[models]] entry; an existing model is never modified.
 
     Args:
         pipeline_name: The name of the pipeline project to deploy.
@@ -95,12 +96,18 @@ def deploy_training(
         )
 
     # Validate before building the image so a config error fails fast.
-    model_settings = _parse_models(pipeline_config.config.get("models"), model_targets)
+    model_settings = _parse_models(
+        pipeline_config.config.get("models"),
+        model_targets,
+        pipeline_config.pipeline_dir,
+    )
     section("Models (applied only when created)")
     if not model_settings:
         kv("Status", "no [[models]] — new models are created with their name only")
     for model_name, settings in model_settings.items():
-        declared = [key for key in ("description", "tags") if key in settings]
+        declared = [
+            key for key in ("description", "tags", "thumbnail") if key in settings
+        ]
         kv(model_name, ", ".join(declared) if declared else "name only")
 
     dataset_constraints = parse_dataset_constraints(pipeline_config.config)
@@ -435,10 +442,15 @@ def _get_or_create_model_version_tag(
     )
 
 
-_MODEL_KEYS = frozenset({"name", "description", "tags"})
+_MODEL_KEYS = frozenset({"name", "description", "tags", "thumbnail"})
+
+# Field of PATCH /api/model/{id} that holds the model image (checked against the
+# request the web app sends). Not exposed by the SDK: Model.update only sends name
+# and description.
+_MODEL_THUMBNAIL_FIELD = "thumbnail_object_name"
 
 
-def _parse_model_entry(entry, field: str) -> tuple[str, dict]:
+def _parse_model_entry(entry, field: str, pipeline_dir: Path) -> tuple[str, dict]:
     """Validate one [[models]] entry. Returns (name, declared details).
 
     Raises:
@@ -465,14 +477,20 @@ def _parse_model_entry(entry, field: str) -> tuple[str, dict]:
         )
     if "tags" in entry:
         details["tags"] = _parse_tags(entry["tags"], f"{field}.tags")
+    if "thumbnail" in entry:
+        details["thumbnail"] = _resolve_thumbnail_path(
+            entry["thumbnail"], pipeline_dir, f"{field}.thumbnail"
+        )
     return name, details
 
 
-def _parse_models(value, model_targets: list[dict]) -> dict[str, dict]:
+def _parse_models(
+    value, model_targets: list[dict], pipeline_dir: Path
+) -> dict[str, dict]:
     """Validate [[models]]: details applied to models created by the deploy.
 
-    Returns {model name: {"description": ..., "tags": [...]}} with only the keys
-    each entry declares. Every name must be the origin_name of a target.
+    Returns {model name: {"description": ..., "tags": [...], "thumbnail": Path}}
+    with only the keys each entry declares. Every name must be the origin_name of a target.
 
     Raises:
         typer.Exit: On a malformed entry, an unknown or duplicate name.
@@ -488,7 +506,7 @@ def _parse_models(value, model_targets: list[dict]) -> dict[str, dict]:
     origin_names = {target["origin_name"] for target in model_targets}
     settings: dict[str, dict] = {}
     for i, entry in enumerate(value):
-        name, details = _parse_model_entry(entry, f"models[{i}]")
+        name, details = _parse_model_entry(entry, f"models[{i}]", pipeline_dir)
         if name in settings:
             typer.echo(f"❌ Duplicate [[models]] entry for '{name}'.")
             raise typer.Exit(code=1)
@@ -524,7 +542,23 @@ def _get_or_create_model(
                 for tag in tag_names
             ]
         )
+    thumbnail_path = settings.get("thumbnail")
+    if thumbnail_path is not None:
+        _set_model_thumbnail(model, thumbnail_path)
     return model
+
+
+def _set_model_thumbnail(model: Model, path: Path) -> None:
+    """Upload an image and set it as the model thumbnail, as the web app does."""
+    connection = model.connection
+    object_name = connection._generate_object_name(
+        path.name, ObjectDataType.MODEL_THUMB, context={"model_id": model.id}
+    )
+    connection.upload_file(object_name, path)
+    connection.patch(
+        f"/api/model/{model.id}",
+        data=json.dumps({_MODEL_THUMBNAIL_FIELD: object_name}),
+    )
 
 
 def _sync_model_version_tags(
@@ -614,7 +648,7 @@ def _ensure_model_versions_on_host(
         image_tag: Docker tag to attach (deploy phase only).
         dataset_constraints: Dataset version constraints payload to set on each
             version (deploy phase only). None leaves the platform value untouched.
-        model_settings: Details ({"description", "tags"}) of each model by name,
+        model_settings: Details ({"description", "tags", "thumbnail"}) of each model by name,
             applied only when this call creates the model (in either phase).
         apply_deployment: When False, only verify/create resources without updating
             existing versions. When True, push docker image + parameters to each target.

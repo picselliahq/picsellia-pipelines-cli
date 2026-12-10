@@ -1,5 +1,6 @@
 """Unit tests for the training deployer (no network: the Picsellia client is mocked)."""
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call
@@ -482,20 +483,20 @@ def test_existing_model_is_never_modified():
 TARGETS = [TARGET, {**TARGET, "origin_name": "Other"}]
 
 
-def test_parse_models():
+def test_parse_models(tmp_path):
     value = [
         {"name": "MyModel", "description": "All detectors", "tags": ["a", "a "]},
         {"name": "Other"},
     ]
 
-    assert _parse_models(value, TARGETS) == {
+    assert _parse_models(value, TARGETS, tmp_path) == {
         "MyModel": {"description": "All detectors", "tags": ["a"]},
         "Other": {},
     }
 
 
-def test_parse_models_absent():
-    assert _parse_models(None, TARGETS) == {}
+def test_parse_models_absent(tmp_path):
+    assert _parse_models(None, TARGETS, tmp_path) == {}
 
 
 @pytest.mark.parametrize(
@@ -508,9 +509,61 @@ def test_parse_models_absent():
         [{"name": "MyModel", "private": True}],
         [{"name": "MyModel", "tags": "yolo"}],
         [{"name": "MyModel", "description": 3}],
+        [{"name": "MyModel", "thumbnail": "missing.png"}],
         ["MyModel"],
     ],
 )
-def test_parse_models_rejects_invalid_config(value):
+def test_parse_models_rejects_invalid_config(tmp_path, value):
     with pytest.raises(typer.Exit):
-        _parse_models(value, TARGETS)
+        _parse_models(value, TARGETS, tmp_path)
+
+
+# ── Model thumbnail ──────────────────────────────────────────────────────────
+
+MODEL_IMAGE = Path("/pipeline/model.png")
+
+
+def test_parse_models_resolves_thumbnail(tmp_path):
+    (tmp_path / "model.png").write_bytes(b"png")
+    value = [{"name": "MyModel", "thumbnail": "model.png"}]
+
+    assert _parse_models(value, TARGETS, tmp_path) == {
+        "MyModel": {"thumbnail": tmp_path / "model.png"}
+    }
+
+
+def test_missing_model_is_created_with_its_thumbnail():
+    client, model, _mv = _client_creating_model()
+    model.id = "model-id"
+    connection = model.connection
+    connection._generate_object_name.return_value = "obj/model.png"
+
+    _run(
+        client,
+        apply_deployment=False,
+        model_settings={"MyModel": {"thumbnail": MODEL_IMAGE}},
+    )
+
+    connection._generate_object_name.assert_called_once_with(
+        "model.png", ObjectDataType.MODEL_THUMB, context={"model_id": "model-id"}
+    )
+    connection.upload_file.assert_called_once_with("obj/model.png", MODEL_IMAGE)
+    connection.patch.assert_called_once()
+    url = connection.patch.call_args.args[0]
+    payload = json.loads(connection.patch.call_args.kwargs["data"])
+    assert url == "/api/model/model-id"
+    assert payload == {"thumbnail_object_name": "obj/model.png"}
+
+
+def test_existing_model_thumbnail_is_never_changed():
+    client, model, _mv = _make_client(version_exists=True)
+
+    _run(
+        client,
+        apply_deployment=True,
+        model_settings={"MyModel": {"thumbnail": MODEL_IMAGE}},
+    )
+
+    model.connection._generate_object_name.assert_not_called()
+    model.connection.upload_file.assert_not_called()
+    model.connection.patch.assert_not_called()
