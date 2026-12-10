@@ -1,7 +1,7 @@
 from pathlib import Path
 
 import typer
-from picsellia import Client, ModelVersion
+from picsellia import Client, ModelVersion, Tag
 from picsellia.exceptions import ResourceNotFoundError
 from picsellia.types.enums import Framework, InferenceType, ObjectDataType
 
@@ -49,6 +49,7 @@ def deploy_training(
            when [dataset_constraints] is declared, its dataset version constraints.
            [metadata] description is set on each model version (replaced at each deploy).
            [metadata] thumbnail, when declared, is uploaded as each version's image.
+           [metadata] tags, when declared, become exactly the tags of each version.
 
     Args:
         pipeline_name: The name of the pipeline project to deploy.
@@ -74,6 +75,11 @@ def deploy_training(
     # Validate before building the image so a missing file fails fast.
     thumbnail_path = _resolve_thumbnail_path(pipeline_config)
     kv("Thumbnail", str(thumbnail_path) if thumbnail_path else "not declared")
+    tags = _parse_tags(pipeline_config)
+    if tags is None:
+        kv("Tags", "not declared — left unchanged on the platform")
+    else:
+        kv("Tags", ", ".join(tags) if tags else "none — existing tags will be removed")
 
     prompt_docker_image_if_missing(pipeline_config=pipeline_config)
     new_version = bump_pipeline_version(pipeline_config=pipeline_config, bump=bump)
@@ -156,6 +162,7 @@ def deploy_training(
             dataset_constraints=dataset_constraints,
             description=pipeline_config.get("metadata", "description"),
             thumbnail_path=thumbnail_path,
+            tags=tags,
             apply_deployment=True,
         )
         _log_model_version_results(deploy_results, title="Deploy results")
@@ -332,6 +339,58 @@ def _set_model_version_thumbnail(mv: ModelVersion, path: Path) -> None:
     mv.update(thumb_object_name=object_name)
 
 
+def _parse_tags(cfg: PipelineConfig) -> list[str] | None:
+    """Read [metadata] tags as a list of unique, non-empty tag names.
+
+    Returns None when the key is missing, so the platform tags are left untouched.
+
+    Raises:
+        typer.Exit: If tags is not a list of non-empty strings.
+    """
+    value = cfg.get("metadata", "tags")
+    if value is None:
+        return None
+    if not isinstance(value, list) or not all(
+        isinstance(tag, str) and tag.strip() for tag in value
+    ):
+        typer.echo(
+            "❌ Invalid [metadata] tags: expected a list of non-empty strings, "
+            'e.g. tags = ["yolov8", "detection"].'
+        )
+        raise typer.Exit(code=1)
+    return list(dict.fromkeys(tag.strip() for tag in value))
+
+
+def _get_or_create_model_version_tag(
+    client: Client, name: str, cache: dict[str, Tag]
+) -> Tag:
+    """Find an organization model version tag by name, creating it if missing."""
+    if name not in cache:
+        try:
+            cache[name] = client.find_model_version_tag(name)
+        except ResourceNotFoundError:
+            cache[name] = client.create_model_version_tag(name)
+    return cache[name]
+
+
+def _sync_model_version_tags(
+    client: Client, mv: ModelVersion, tag_names: list[str], cache: dict[str, Tag]
+) -> tuple[int, int]:
+    """Make the version's tags exactly tag_names. Returns (added, removed) counts."""
+    current = {tag.name: tag for tag in mv.get_tags()}
+    to_add = [
+        _get_or_create_model_version_tag(client, name, cache)
+        for name in tag_names
+        if name not in current
+    ]
+    to_remove = [tag for name, tag in current.items() if name not in tag_names]
+    if to_add:
+        mv.add_tags(to_add)
+    if to_remove:
+        mv.remove_tags(to_remove)
+    return len(to_add), len(to_remove)
+
+
 def _log_model_version_results(
     results: list[ModelVersionDeployResult], *, title: str
 ) -> None:
@@ -348,6 +407,35 @@ def _log_model_version_results(
         typer.echo("")
 
 
+def _apply_version_settings(
+    client: Client,
+    mv: ModelVersion,
+    *,
+    thumbnail_path: Path | None,
+    tags: list[str] | None,
+    dataset_constraints: dict | None,
+    tag_cache: dict[str, Tag],
+) -> str:
+    """Apply thumbnail, tags and dataset constraints (deploy phase).
+
+    Each setting set to None is left untouched. Returns a note for the deploy results.
+    """
+    notes = ""
+    if thumbnail_path is not None:
+        _set_model_version_thumbnail(mv, thumbnail_path)
+        notes += " — thumbnail"
+    if tags is not None:
+        added, removed = _sync_model_version_tags(client, mv, tags, tag_cache)
+        notes += f" — tags +{added}/-{removed}"
+    if dataset_constraints is not None:
+        apply_dataset_constraints(mv, dataset_constraints)
+        notes += (
+            f" — {len(dataset_constraints['constraints_groups'])} "
+            "dataset constraint group(s)"
+        )
+    return notes
+
+
 def _ensure_model_versions_on_host(
     client: Client,
     model_targets: list[dict],
@@ -357,6 +445,7 @@ def _ensure_model_versions_on_host(
     dataset_constraints: dict | None = None,
     description: str | None = None,
     thumbnail_path: Path | None = None,
+    tags: list[str] | None = None,
     *,
     apply_deployment: bool = False,
 ) -> list[ModelVersionDeployResult]:
@@ -375,6 +464,9 @@ def _ensure_model_versions_on_host(
             same description.
         thumbnail_path: Image uploaded as each version's thumbnail (deploy phase
             only). None leaves the platform image untouched.
+        tags: Tag names each version must have exactly (deploy phase only): missing
+            tags are created/attached, others are detached. None leaves the
+            platform tags untouched; [] removes them all.
         apply_deployment: When False, only verify/create resources without updating
             existing versions. When True, push docker image + parameters to each target.
 
@@ -384,6 +476,7 @@ def _ensure_model_versions_on_host(
     results: list[ModelVersionDeployResult] = []
     docker_flags = ["--gpus all", "--ipc host", "--name training"]
     base_parameters = default_parameters or {}
+    tag_cache: dict[str, Tag] = {}
 
     for target in model_targets:
         target_label = f"{target['origin_name']}:{target['name']}"
@@ -445,36 +538,21 @@ def _ensure_model_versions_on_host(
                 description=description or None,
             )
 
-        thumbnail_note = ""
-        if thumbnail_path is not None:
-            _set_model_version_thumbnail(mv, thumbnail_path)
-            thumbnail_note = " — thumbnail"
-
-        constraints_note = ""
-        if dataset_constraints is not None:
-            apply_dataset_constraints(mv, dataset_constraints)
-            constraints_note = (
-                f" — {len(dataset_constraints['constraints_groups'])} "
-                "dataset constraint group(s)"
+        notes = _apply_version_settings(
+            client,
+            mv,
+            thumbnail_path=thumbnail_path,
+            tags=tags,
+            dataset_constraints=dataset_constraints,
+            tag_cache=tag_cache,
+        )
+        results.append(
+            (
+                target_label,
+                "Updated" if version_existed else "Created",
+                f"{target['framework']}/{target['inference_type']} — {docker_ref}"
+                f"{notes}",
             )
-
-        if version_existed:
-            results.append(
-                (
-                    target_label,
-                    "Updated",
-                    f"{target['framework']}/{target['inference_type']} — {docker_ref}"
-                    f"{thumbnail_note}{constraints_note}",
-                )
-            )
-        else:
-            results.append(
-                (
-                    target_label,
-                    "Created",
-                    f"{target['framework']}/{target['inference_type']} — {docker_ref}"
-                    f"{thumbnail_note}{constraints_note}",
-                )
-            )
+        )
 
     return results

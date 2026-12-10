@@ -11,6 +11,7 @@ from picsellia.types.enums import Framework, InferenceType, ObjectDataType
 
 from picsellia_pipelines_cli.commands.training.deployer import (
     _ensure_model_versions_on_host,
+    _parse_tags,
     _resolve_thumbnail_path,
 )
 
@@ -43,15 +44,24 @@ def _make_client(*, version_exists: bool):
     return client, model, mv
 
 
-def _run(client, *, description=None, apply_deployment, thumbnail_path=None):
+def _run(
+    client,
+    *,
+    description=None,
+    apply_deployment,
+    thumbnail_path=None,
+    tags=None,
+    targets=(TARGET,),
+):
     return _ensure_model_versions_on_host(
         client=client,
-        model_targets=[TARGET],
+        model_targets=list(targets),
         default_parameters={"epochs": 3},
         image_name="registry/image" if apply_deployment else None,
         image_tag="1.0.0" if apply_deployment else None,
         description=description,
         thumbnail_path=thumbnail_path,
+        tags=tags,
         apply_deployment=apply_deployment,
     )
 
@@ -206,3 +216,119 @@ def test_resolve_thumbnail_rejects_non_image(tmp_path):
 
     with pytest.raises(typer.Exit):
         _resolve_thumbnail_path(_cfg(tmp_path, "thumb.gif"))
+
+
+# ── Tags ─────────────────────────────────────────────────────────────────────
+
+
+def _tag(name):
+    tag = MagicMock(name=f"tag:{name}")
+    tag.name = name
+    return tag
+
+
+def _client_with_tags(current, known):
+    """Version tagged with `current`; `known` tags exist in the organization."""
+    client, model, mv = _make_client(version_exists=True)
+    mv.get_tags.return_value = [_tag(name) for name in current]
+    org_tags = {name: _tag(name) for name in known}
+
+    def find(name):
+        if name not in org_tags:
+            raise ResourceNotFoundError(name)
+        return org_tags[name]
+
+    client.find_model_version_tag.side_effect = find
+    client.create_model_version_tag.side_effect = _tag
+    return client, model, mv
+
+
+def _names(mock_call):
+    return [tag.name for tag in mock_call.args[0]]
+
+
+def test_deploy_tags_sync_adds_missing_and_removes_extra():
+    client, _model, mv = _client_with_tags(current=["keep", "old"], known=["new"])
+
+    results = _run(client, apply_deployment=True, tags=["keep", "new"])
+
+    assert _names(mv.add_tags.call_args) == ["new"]
+    assert _names(mv.remove_tags.call_args) == ["old"]
+    client.create_model_version_tag.assert_not_called()
+    assert "tags +1/-1" in results[0][2]
+
+
+def test_deploy_tags_creates_unknown_organization_tag():
+    client, _model, mv = _client_with_tags(current=[], known=[])
+
+    _run(client, apply_deployment=True, tags=["brand-new"])
+
+    client.create_model_version_tag.assert_called_once_with("brand-new")
+    assert _names(mv.add_tags.call_args) == ["brand-new"]
+    mv.remove_tags.assert_not_called()
+
+
+def test_deploy_empty_tags_removes_all():
+    client, _model, mv = _client_with_tags(current=["a", "b"], known=[])
+
+    _run(client, apply_deployment=True, tags=[])
+
+    mv.add_tags.assert_not_called()
+    assert _names(mv.remove_tags.call_args) == ["a", "b"]
+
+
+def test_deploy_tags_already_in_sync_changes_nothing():
+    client, _model, mv = _client_with_tags(current=["a"], known=["a"])
+
+    _run(client, apply_deployment=True, tags=["a"])
+
+    mv.add_tags.assert_not_called()
+    mv.remove_tags.assert_not_called()
+
+
+def test_deploy_without_tags_leaves_them_untouched():
+    client, _model, mv = _client_with_tags(current=["a"], known=[])
+
+    _run(client, apply_deployment=True, tags=None)
+
+    mv.get_tags.assert_not_called()
+    mv.add_tags.assert_not_called()
+    mv.remove_tags.assert_not_called()
+
+
+def test_precheck_never_touches_tags():
+    client, _model, mv = _client_with_tags(current=["a"], known=[])
+
+    _run(client, apply_deployment=False, tags=["b"])
+
+    mv.get_tags.assert_not_called()
+    client.find_model_version_tag.assert_not_called()
+
+
+def test_deploy_tags_are_resolved_once_for_several_targets():
+    client, _model, _mv = _client_with_tags(current=[], known=["shared"])
+    second = {**TARGET, "name": "v2"}
+
+    _run(client, apply_deployment=True, tags=["shared"], targets=(TARGET, second))
+
+    client.find_model_version_tag.assert_called_once_with("shared")
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, None),
+        ([], []),
+        ([" yolov8 ", "detection", "yolov8"], ["yolov8", "detection"]),
+    ],
+)
+def test_parse_tags(value, expected):
+    cfg = SimpleNamespace(get=lambda section, key: value)
+    assert _parse_tags(cfg) == expected
+
+
+@pytest.mark.parametrize("value", ["yolov8", ["ok", 3], ["ok", "  "]])
+def test_parse_tags_rejects_invalid_values(value):
+    cfg = SimpleNamespace(get=lambda section, key: value)
+    with pytest.raises(typer.Exit):
+        _parse_tags(cfg)

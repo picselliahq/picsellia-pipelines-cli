@@ -388,6 +388,18 @@ thumbnail = "assets/thumbnail.png"
 - When `thumbnail` is missing or empty, `deploy` leaves the image set on the platform untouched.
 - The file is checked before the Docker build: `deploy` stops if it does not exist or is not a PNG / JPEG.
 
+**Tags** (optional): `[metadata] tags` is the list of tags every listed model version must have.
+
+```toml
+[metadata]
+tags = ["yolov8", "detection"]
+```
+
+- `deploy` makes the tags of each model version **exactly** this list: missing tags are added (and created in the organization if needed), and tags that are not in the list are **removed**, including tags added on the platform.
+- `tags = []` removes all the tags of the listed model versions.
+- When `tags` is absent, `deploy` leaves the tags set on the platform untouched.
+- The list is checked before the Docker build: it must contain non-empty strings (duplicates and surrounding spaces are ignored).
+
 **Dataset constraints** (optional): declare which dataset versions the training expects, as named groups of aliases. Picsellia uses them to assign dataset versions when an experiment is created from the model version (Model version → Settings → Constraints).
 
 ```toml
