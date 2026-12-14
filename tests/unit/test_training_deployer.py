@@ -599,8 +599,8 @@ def test_deploy_without_labels_leaves_them_untouched():
     ("value", "expected"),
     [
         (["car", " person "], {"0": "car", "1": "person"}),
-        ({"2": "dog", "1": "cat"}, {"1": "cat", "2": "dog"}),
-        ({"01": "cat"}, {"1": "cat"}),
+        ({"1": "dog", "0": "cat"}, {"0": "cat", "1": "dog"}),
+        ({"00": "cat"}, {"0": "cat"}),
     ],
 )
 def test_parse_labels(value, expected):
@@ -618,9 +618,12 @@ def test_parse_labels(value, expected):
         ["car", "car"],
         {"-1": "car"},
         {"a": "car"},
-        {"1": "car", "01": "dog"},
+        {"0": "car", "00": "dog"},
         {"²": "car"},
         {"٣": "car"},
+        {"0": "car", "2": "dog"},
+        {"1": "car", "2": "dog"},
+        {"1": "car"},
     ],
 )
 def test_parse_labels_rejects_invalid_values(value):

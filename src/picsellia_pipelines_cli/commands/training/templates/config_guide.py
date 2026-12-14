@@ -40,6 +40,7 @@ TRAINING_CONFIG_GUIDE = (
     "#   thumbnail: .png / .jpg / .jpeg, relative to this folder\n"
     "#   tags:      the EXACT tags of the version (other tags are removed)\n"
     '#   labels:    labelmap, a list gives indexes from 0 → {"0": "car", "1": "person"}\n'
+    "#              (indexes 0..N-1, no gap); skip it if training sets the labelmap\n"
     + _commented(MODEL_VERSION_SETTINGS_EXAMPLE)
     + "#\n"
     "# Several targets: replace [model_version] with [[model_versions]] rows, each\n"

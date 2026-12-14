@@ -450,11 +450,12 @@ _LABELS_EXAMPLE = (
 def _parse_labels(value, field: str) -> dict[str, str]:
     """Validate a model version labelmap and return it as {"<index>": "<name>"}.
 
-    A list maps names to indexes from 0, in order; a table gives explicit indexes.
+    A list maps names to indexes from 0, in order; a table gives explicit indexes,
+    which must still run from 0 to N-1 with no gap (class ids of the model output).
 
     Raises:
-        typer.Exit: If the labelmap is empty, has an empty or duplicate name, or an
-            index that is not a non-negative integer.
+        typer.Exit: If the labelmap is empty, has an empty or duplicate name, an
+            index that is not a non-negative integer, or indexes with a gap.
     """
     if isinstance(value, list):
         items = [(str(index), name) for index, name in enumerate(value)]
@@ -489,6 +490,14 @@ def _parse_labels(value, field: str) -> dict[str, str]:
         raise typer.Exit(code=1)
     if len(set(labels.values())) != len(labels):
         typer.echo(f"❌ Invalid {field}: each label name must be unique.")
+        raise typer.Exit(code=1)
+    missing = sorted(set(range(len(labels))) - {int(index) for index in labels})
+    if missing:
+        typer.echo(
+            f"❌ Invalid {field}: indexes must run from 0 to {len(labels) - 1} "
+            f"with no gap (missing: {', '.join(map(str, missing))}), "
+            f"{_LABELS_EXAMPLE}."
+        )
         raise typer.Exit(code=1)
     return dict(sorted(labels.items(), key=lambda item: int(item[0])))
 
