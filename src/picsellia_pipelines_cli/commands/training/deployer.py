@@ -1,6 +1,6 @@
-import json
 from pathlib import Path
 
+import orjson
 import typer
 from picsellia import Client, Model, ModelVersion, Tag
 from picsellia.exceptions import ResourceNotFoundError
@@ -75,7 +75,6 @@ def deploy_training(
     section("🧩 Pipeline")
     kv("Type", pipeline_config.get("metadata", "type"))
     kv("Description", pipeline_config.get("metadata", "description"))
-    _warn_ignored_metadata_keys(pipeline_config.config.get("metadata") or {})
 
     prompt_docker_image_if_missing(pipeline_config=pipeline_config)
     new_version = bump_pipeline_version(pipeline_config=pipeline_config, bump=bump)
@@ -193,6 +192,26 @@ def deploy_training(
         kv(target_label, f"{status} — {details}")
     typer.echo("")
     hr()
+    _report_deploy_outcome(pipeline_name, deploy_results)
+
+
+def _report_deploy_outcome(
+    pipeline_name: str, deploy_results: list[ModelVersionDeployResult]
+) -> None:
+    """Print the final deploy message.
+
+    Raises:
+        typer.Exit: With code 1 if any model version failed to deploy.
+    """
+    failed = [result for result in deploy_results if result[1] == "Error"]
+    if failed:
+        typer.secho(
+            f"❌ Training pipeline '{pipeline_name}': {len(failed)} of "
+            f"{len(deploy_results)} model version(s) failed to deploy",
+            fg=typer.colors.RED,
+            bold=True,
+        )
+        raise typer.Exit(code=1)
     typer.secho(
         f"Training pipeline '{pipeline_name}' deployed to "
         f"{len(deploy_results)} model version(s)",
@@ -207,7 +226,7 @@ def deploy_training(
 
 
 def _normalize_model_target(
-    target: dict, index: int | None = None, pipeline_dir: Path | None = None
+    target: dict, pipeline_dir: Path, index: int | None = None
 ) -> dict:
     """Validate and normalize a model version target from config.
 
@@ -246,7 +265,7 @@ def _normalize_model_target(
         )
     if "thumbnail" in target:
         normalized["thumbnail"] = _resolve_thumbnail_path(
-            target["thumbnail"], pipeline_dir or Path.cwd(), f"{prefix}.thumbnail"
+            target["thumbnail"], pipeline_dir, f"{prefix}.thumbnail"
         )
     if "tags" in target:
         normalized["tags"] = _parse_tags(target["tags"], f"{prefix}.tags")
@@ -257,18 +276,6 @@ def _normalize_model_target(
 
 # Optional per-target settings synced to the model version at deploy.
 _VERSION_SETTING_KEYS = ("description", "thumbnail", "tags", "labels")
-
-
-def _warn_ignored_metadata_keys(metadata: dict) -> None:
-    """Warn about model version settings put in [metadata], where they are ignored."""
-    ignored = [key for key in ("thumbnail", "tags", "labels") if key in metadata]
-    if ignored:
-        kv(
-            "Ignored",
-            f"[metadata] {', '.join(ignored)} — declare them on [model_version] "
-            "or on each [[model_versions]] row",
-            level="warn",
-        )
 
 
 _MODEL_VERSION_DEPLOY_KEYS = frozenset(
@@ -282,15 +289,24 @@ def _model_version_section_is_defined(table: dict) -> bool:
 
 
 def _dedupe_model_targets(targets: list[dict]) -> list[dict]:
-    """Keep one entry per (origin_name, name); later entries override earlier ones."""
+    """Keep one entry per (origin_name, name).
+
+    Identical rows are merged; rows that differ would silently lose settings.
+
+    Raises:
+        typer.Exit: If two rows target the same model version with different values.
+    """
     by_key: dict[tuple[str, str], dict] = {}
-    order: list[tuple[str, str]] = []
     for target in targets:
         key = (target["origin_name"], target["name"])
-        if key not in by_key:
-            order.append(key)
+        if key in by_key and by_key[key] != target:
+            typer.echo(
+                f"❌ Duplicate [[model_versions]] rows for '{key[0]}:{key[1]}' "
+                "with different values: keep a single row per model version."
+            )
+            raise typer.Exit(code=1)
         by_key[key] = target
-    return [by_key[key] for key in order]
+    return list(by_key.values())
 
 
 def _get_model_targets(cfg: PipelineConfig) -> list[dict]:
@@ -458,7 +474,7 @@ def _parse_labels(value, field: str) -> dict[str, str]:
 
     labels: dict[str, str] = {}
     for index, name in items:
-        if not (isinstance(index, str) and index.isdigit()):
+        if not (isinstance(index, str) and index.isascii() and index.isdigit()):
             typer.echo(
                 f"❌ Invalid {field}: index '{index}' is not a non-negative integer, "
                 f"{_LABELS_EXAMPLE}."
@@ -576,16 +592,37 @@ def _parse_models(
 
 def _get_or_create_model(
     client: Client, name: str, settings: dict, tag_cache: dict[str, Tag]
-) -> Model:
-    """Return the model named `name`, creating it with `settings` if missing.
+) -> tuple[Model, bool]:
+    """Return (model named `name`, whether it was created), creating it with `settings`.
 
     An existing model is returned as it is: its details are never modified.
+
+    Raises:
+        typer.Exit: If the model was created but its tags or image could not be set.
     """
     try:
-        return client.get_model(name=name)
+        return client.get_model(name=name), False
     except ResourceNotFoundError:
         pass
     model = client.create_model(name=name, description=settings.get("description"))
+    try:
+        _set_new_model_details(client, model, settings, tag_cache)
+    except Exception as e:
+        typer.echo(
+            f"❌ Model '{name}' was created, but its [[models]] details could not all "
+            f"be set: {e}\n"
+            "   deploy never modifies an existing model: finish it in the web app, "
+            "or delete it and deploy again.",
+            err=True,
+        )
+        raise typer.Exit(code=1) from e
+    return model, True
+
+
+def _set_new_model_details(
+    client: Client, model: Model, settings: dict, tag_cache: dict[str, Tag]
+) -> None:
+    """Attach the [[models]] tags and image to a model this deploy just created."""
     tag_names = settings.get("tags")
     if tag_names:
         model.add_tags(
@@ -599,7 +636,6 @@ def _get_or_create_model(
     thumbnail_path = settings.get("thumbnail")
     if thumbnail_path is not None:
         _set_model_thumbnail(model, thumbnail_path)
-    return model
 
 
 def _set_model_thumbnail(model: Model, path: Path) -> None:
@@ -611,7 +647,7 @@ def _set_model_thumbnail(model: Model, path: Path) -> None:
     connection.upload_file(object_name, path)
     connection.patch(
         f"/api/model/{model.id}",
-        data=json.dumps({_MODEL_THUMBNAIL_FIELD: object_name}),
+        data=orjson.dumps({_MODEL_THUMBNAIL_FIELD: object_name}),
     )
 
 
@@ -717,89 +753,128 @@ def _ensure_model_versions_on_host(
     model_tag_cache: dict[str, Tag] = {}
     model_settings = model_settings or {}
 
+    warned_models: set[str] = set()
+
     for target in model_targets:
         target_label = f"{target['origin_name']}:{target['name']}"
-        framework = Framework[target["framework"]]
-        inference_type = InferenceType[target["inference_type"]]
-        target_description = target.get("description")
-        target_labels = target.get("labels")
-
-        model = _get_or_create_model(
-            client,
-            target["origin_name"],
-            model_settings.get(target["origin_name"], {}),
-            model_tag_cache,
-        )
-
-        version_existed = True
+        details = model_settings.get(target["origin_name"], {})
         try:
-            mv = model.get_version(version=target["name"])
-        except ResourceNotFoundError:
-            version_existed = False
-            mv = model.create_version(
-                name=target["name"],
-                framework=framework,
-                type=inference_type,
-                docker_image_name=image_name if apply_deployment else None,
-                docker_tag=image_tag if apply_deployment else None,
-                docker_flags=docker_flags if apply_deployment else None,
-                base_parameters=base_parameters,
-                description=(target_description or None) if apply_deployment else None,
-                labels=target_labels if apply_deployment else None,
+            model, created = _get_or_create_model(
+                client, target["origin_name"], details, model_tag_cache
             )
-
-        if not apply_deployment:
-            if version_existed:
-                results.append(
-                    (target_label, "Verified", "Model version already exists")
-                )
-            else:
-                results.append(
-                    (
-                        target_label,
-                        "Created",
-                        "Model version created (docker will be set on deploy)",
+            if details and not created and target["origin_name"] not in warned_models:
+                warned_models.add(target["origin_name"])
+                if not apply_deployment:
+                    kv(
+                        "Model",
+                        f"{target['origin_name']} already exists — its [[models]] "
+                        "entry is ignored (an existing model is never modified)",
+                        level="warn",
                     )
+            results.append(
+                _ensure_target_version(
+                    client,
+                    model,
+                    target,
+                    base_parameters=base_parameters,
+                    docker_flags=docker_flags,
+                    image_name=image_name,
+                    image_tag=image_tag,
+                    dataset_constraints=dataset_constraints,
+                    tag_cache=tag_cache,
+                    apply_deployment=apply_deployment,
                 )
-            continue
-
-        docker_ref = (
-            f"{image_name}:{image_tag}"
-            if image_name and image_tag
-            else (image_name or "not set")
-        )
-        if version_existed:
-            # The SDK rejects some types on update (e.g. MASK) even when they do
-            # not change, so only send framework/type when they actually differ.
-            mv.update(
-                name=target["name"],
-                framework=framework if mv.framework != framework else None,
-                type=inference_type if mv.type != inference_type else None,
-                docker_image_name=image_name,
-                docker_tag=image_tag,
-                docker_flags=docker_flags,
-                base_parameters=base_parameters,
-                description=target_description or None,
-                labels=target_labels,
             )
-
-        notes = _apply_version_settings(
-            client,
-            mv,
-            thumbnail_path=target.get("thumbnail"),
-            tags=target.get("tags"),
-            dataset_constraints=dataset_constraints,
-            tag_cache=tag_cache,
-        )
-        if target_labels is not None:
-            notes += f" — {len(target_labels)} labels"
-        results.append(
-            (
-                target_label,
-                "Updated" if version_existed else "Created",
-                f"{target['framework']}/{target['inference_type']} — {docker_ref}"
-                f"{notes}",
-            )
-        )
+        except typer.Exit:
+            raise
+        except Exception as e:
+            # Pre-check errors stop the deploy before the build; in the deploy
+            # phase, report the failed target and go on with the others.
+            if not apply_deployment:
+                raise
+            results.append((target_label, "Error", f"{type(e).__name__}: {e}"))
 
     return results
+
+
+def _ensure_target_version(
+    client: Client,
+    model: Model,
+    target: dict,
+    *,
+    base_parameters: dict,
+    docker_flags: list[str],
+    image_name: str | None,
+    image_tag: str | None,
+    dataset_constraints: dict | None,
+    tag_cache: dict[str, Tag],
+    apply_deployment: bool,
+) -> ModelVersionDeployResult:
+    """Ensure one target's model version exists and, in the deploy phase, update it."""
+    target_label = f"{target['origin_name']}:{target['name']}"
+    framework = Framework[target["framework"]]
+    inference_type = InferenceType[target["inference_type"]]
+    target_description = target.get("description")
+    target_labels = target.get("labels")
+
+    version_existed = True
+    try:
+        mv = model.get_version(version=target["name"])
+    except ResourceNotFoundError:
+        version_existed = False
+        mv = model.create_version(
+            name=target["name"],
+            framework=framework,
+            type=inference_type,
+            docker_image_name=image_name if apply_deployment else None,
+            docker_tag=image_tag if apply_deployment else None,
+            docker_flags=docker_flags if apply_deployment else None,
+            base_parameters=base_parameters,
+            description=(target_description or None) if apply_deployment else None,
+            labels=target_labels if apply_deployment else None,
+        )
+
+    if not apply_deployment:
+        if version_existed:
+            return (target_label, "Verified", "Model version already exists")
+        return (
+            target_label,
+            "Created",
+            "Model version created (docker will be set on deploy)",
+        )
+
+    docker_ref = (
+        f"{image_name}:{image_tag}"
+        if image_name and image_tag
+        else (image_name or "not set")
+    )
+    if version_existed:
+        # The SDK rejects some types on update (e.g. MASK) even when they do
+        # not change, so only send framework/type when they actually differ.
+        mv.update(
+            name=target["name"],
+            framework=framework if mv.framework != framework else None,
+            type=inference_type if mv.type != inference_type else None,
+            docker_image_name=image_name,
+            docker_tag=image_tag,
+            docker_flags=docker_flags,
+            base_parameters=base_parameters,
+            description=target_description or None,
+            labels=target_labels,
+        )
+
+    notes = _apply_version_settings(
+        client,
+        mv,
+        thumbnail_path=target.get("thumbnail"),
+        tags=target.get("tags"),
+        dataset_constraints=dataset_constraints,
+        tag_cache=tag_cache,
+    )
+    if target_labels is not None:
+        notes += f" — {len(target_labels)} labels"
+    return (
+        target_label,
+        "Updated" if version_existed else "Created",
+        f"{target['framework']}/{target['inference_type']} — {docker_ref}{notes}",
+    )

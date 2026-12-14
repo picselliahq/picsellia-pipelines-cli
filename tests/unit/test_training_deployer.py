@@ -16,8 +16,8 @@ from picsellia_pipelines_cli.commands.training.deployer import (
     _parse_labels,
     _parse_models,
     _parse_tags,
+    _report_deploy_outcome,
     _resolve_thumbnail_path,
-    _warn_ignored_metadata_keys,
 )
 
 TARGET = {
@@ -405,22 +405,6 @@ def test_settings_only_apply_to_the_target_declaring_them():
     v2_mv.get_tags.assert_not_called()
 
 
-def test_warns_about_settings_left_in_metadata(capsys):
-    _warn_ignored_metadata_keys(
-        {"description": "Pipeline", "thumbnail": "a.png", "tags": ["x"]}
-    )
-
-    out = capsys.readouterr().out
-    assert "[metadata] thumbnail, tags" in out
-    assert "description" not in out
-
-
-def test_no_warning_for_metadata_description_only(capsys):
-    _warn_ignored_metadata_keys({"description": "Pipeline", "name": "p"})
-
-    assert capsys.readouterr().out == ""
-
-
 # ── [[models]] ───────────────────────────────────────────────────────────────
 
 MODEL_DETAILS = {"MyModel": {"description": "All detectors", "tags": ["yolo", "known"]}}
@@ -635,6 +619,8 @@ def test_parse_labels(value, expected):
         {"-1": "car"},
         {"a": "car"},
         {"1": "car", "01": "dog"},
+        {"²": "car"},
+        {"٣": "car"},
     ],
 )
 def test_parse_labels_rejects_invalid_values(value):
@@ -659,7 +645,98 @@ def test_targets_read_own_labels(tmp_path):
     assert "labels" not in v2
 
 
-def test_warns_about_labels_left_in_metadata(capsys):
-    _warn_ignored_metadata_keys({"labels": ["car"]})
+# ── Review fixes: duplicates, existing models, per-target errors ─────────────
 
-    assert "[metadata] labels" in capsys.readouterr().out
+
+def test_identical_duplicate_targets_are_merged(tmp_path):
+    cfg = _pipeline_cfg(tmp_path, {"model_versions": [TARGET, dict(TARGET)]})
+
+    assert len(_get_model_targets(cfg)) == 1
+
+
+def test_duplicate_targets_with_different_values_are_rejected(tmp_path):
+    cfg = _pipeline_cfg(
+        tmp_path,
+        {"model_versions": [{**TARGET, "tags": ["a"]}, {**TARGET, "tags": ["b"]}]},
+    )
+
+    with pytest.raises(typer.Exit):
+        _get_model_targets(cfg)
+
+
+def test_precheck_warns_once_when_existing_model_ignores_its_entry(capsys):
+    client, _model, _mv = _make_client(version_exists=True)
+    targets = (TARGET, {**TARGET, "name": "v2"})
+
+    _run(client, apply_deployment=False, targets=targets, model_settings=MODEL_DETAILS)
+
+    assert capsys.readouterr().out.count("entry is ignored") == 1
+
+
+def test_deploy_phase_does_not_repeat_the_ignored_entry_warning(capsys):
+    client, _model, _mv = _make_client(version_exists=True)
+
+    _run(client, apply_deployment=True, model_settings=MODEL_DETAILS)
+
+    assert "entry is ignored" not in capsys.readouterr().out
+
+
+def test_no_warning_for_existing_model_without_entry(capsys):
+    client, _model, _mv = _make_client(version_exists=True)
+
+    _run(client, apply_deployment=False)
+
+    assert "entry is ignored" not in capsys.readouterr().out
+
+
+def test_created_model_with_failing_details_stops_with_a_clear_error(capsys):
+    client, model, _mv = _client_creating_model()
+    model.add_tags.side_effect = RuntimeError("tag API down")
+
+    with pytest.raises(typer.Exit):
+        _run(client, apply_deployment=False, model_settings=MODEL_DETAILS)
+
+    err = capsys.readouterr().err
+    assert "was created, but its [[models]] details" in err
+    assert "tag API down" in err
+
+
+def test_deploy_failure_is_reported_per_target():
+    client, model, _mv = _make_client(version_exists=True)
+    ok_mv, failing_mv = MagicMock(name="v1"), MagicMock(name="v2")
+    for mv in (ok_mv, failing_mv):
+        mv.framework, mv.type = Framework.ONNX, InferenceType.OBJECT_DETECTION
+    failing_mv.update.side_effect = RuntimeError("boom")
+    model.get_version.side_effect = lambda version: {"v1": ok_mv, "v2": failing_mv}[
+        version
+    ]
+
+    results = _run(
+        client, apply_deployment=True, targets=(TARGET, {**TARGET, "name": "v2"})
+    )
+
+    assert [status for _label, status, _details in results] == ["Updated", "Error"]
+    assert "boom" in results[1][2]
+
+
+def test_precheck_failure_stops_the_deploy():
+    client, model, _mv = _make_client(version_exists=True)
+    model.get_version.side_effect = RuntimeError("boom")
+
+    with pytest.raises(RuntimeError):
+        _run(client, apply_deployment=False)
+
+
+def test_deploy_outcome_exits_non_zero_when_a_target_failed():
+    results = [("M:v1", "Updated", "ok"), ("M:v2", "Error", "boom")]
+
+    with pytest.raises(typer.Exit) as exc_info:
+        _report_deploy_outcome("p", results)
+
+    assert exc_info.value.exit_code == 1
+
+
+def test_deploy_outcome_succeeds_when_all_targets_deployed(capsys):
+    _report_deploy_outcome("p", [("M:v1", "Updated", "ok")])
+
+    assert "deployed to 1 model version(s)" in capsys.readouterr().out
