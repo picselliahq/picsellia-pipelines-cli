@@ -408,7 +408,7 @@ tags = ["yolov8", "detection"]    # model tags, separate from model version tags
 thumbnail = "assets/model.png"    # .png / .jpg / .jpeg, relative to the pipeline folder
 ```
 
-- Applied **only when `deploy` creates the model** (during the pre-check, before the Docker build). An existing model is **never modified**, as it may be shared with other pipelines. The pre-check then warns that its `[[models]]` entry is ignored. If the model is created but its tags or image cannot be set, `deploy` stops and says so: finish the model in the web app, or delete it and deploy again.
+- Applied **only when `deploy` creates the model** (during the pre-check, before the Docker build). An existing model is **never modified**, as it may be shared with other pipelines. The pre-check then notes that its `[[models]]` entry is not applied (you can remove the entry once the model exists). If the model is created but its tags or image cannot be set, `deploy` says so: in the pre-check it stops before the Docker build; in the deploy phase that target is reported as `Error` and the others are still deployed. Finish the model in the web app, or delete it and deploy again.
 - Without a `[[models]]` entry, a new model is created with its name only.
 - Checked before anything is created: each entry needs a `name` that matches a target `origin_name` (catches typos), names are unique, only `name`, `description`, `tags` and `thumbnail` are allowed, and the image must exist and be a PNG / JPEG.
 - The model image is not exposed by the Picsellia SDK: `deploy` sets it the way the web app does. To change the image of an existing model, use the web app (model Settings → General).

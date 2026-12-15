@@ -176,6 +176,8 @@ def deploy_training(
             apply_deployment=True,
         )
         _log_model_version_results(deploy_results, title="Deploy results")
+    except typer.Exit:
+        raise
     except Exception as e:
         typer.echo(f"Error: {e}", err=True)
         deploy_results = [
@@ -599,6 +601,10 @@ def _parse_models(
     return settings
 
 
+class ModelSetupError(RuntimeError):
+    """A model was created by deploy, but its [[models]] details could not all be set."""
+
+
 def _get_or_create_model(
     client: Client, name: str, settings: dict, tag_cache: dict[str, Tag]
 ) -> tuple[Model, bool]:
@@ -607,7 +613,7 @@ def _get_or_create_model(
     An existing model is returned as it is: its details are never modified.
 
     Raises:
-        typer.Exit: If the model was created but its tags or image could not be set.
+        ModelSetupError: If the model was created but its tags or image could not be set.
     """
     try:
         return client.get_model(name=name), False
@@ -624,7 +630,10 @@ def _get_or_create_model(
             "or delete it and deploy again.",
             err=True,
         )
-        raise typer.Exit(code=1) from e
+        raise ModelSetupError(
+            f"model '{name}' was created, but its [[models]] details could not "
+            f"all be set: {e}"
+        ) from e
     return model, True
 
 
@@ -776,9 +785,8 @@ def _ensure_model_versions_on_host(
                 if not apply_deployment:
                     kv(
                         "Model",
-                        f"{target['origin_name']} already exists — its [[models]] "
-                        "entry is ignored (an existing model is never modified)",
-                        level="warn",
+                        f"{target['origin_name']} exists — [[models]] entry not "
+                        "applied (you can remove it)",
                     )
             results.append(
                 _ensure_target_version(
@@ -800,6 +808,8 @@ def _ensure_model_versions_on_host(
             # Pre-check errors stop the deploy before the build; in the deploy
             # phase, report the failed target and go on with the others.
             if not apply_deployment:
+                if isinstance(e, ModelSetupError):
+                    raise typer.Exit(code=1) from e
                 raise
             results.append((target_label, "Error", f"{type(e).__name__}: {e}"))
 
@@ -839,7 +849,7 @@ def _ensure_target_version(
             docker_tag=image_tag if apply_deployment else None,
             docker_flags=docker_flags if apply_deployment else None,
             base_parameters=base_parameters,
-            description=(target_description or None) if apply_deployment else None,
+            description=target_description if apply_deployment else None,
             labels=target_labels if apply_deployment else None,
         )
 
@@ -868,7 +878,7 @@ def _ensure_target_version(
             docker_tag=image_tag,
             docker_flags=docker_flags,
             base_parameters=base_parameters,
-            description=target_description or None,
+            description=target_description,
             labels=target_labels,
         )
 

@@ -117,22 +117,29 @@ def test_deploy_existing_version_updates_description():
     assert results[0][1] == "Updated"
 
 
-@pytest.mark.parametrize("description", [None, ""])
-def test_deploy_existing_version_missing_description_is_not_wiped(description):
+def test_deploy_existing_version_missing_description_is_not_wiped():
     client, _model, mv = _make_client(version_exists=True)
 
-    _run(client, description=description, apply_deployment=True)
+    _run(client, description=None, apply_deployment=True)
 
     assert mv.update.call_args.kwargs["description"] is None
 
 
-@pytest.mark.parametrize("description", [None, ""])
-def test_deploy_missing_version_empty_description_sends_none(description):
+def test_deploy_missing_version_without_description_sends_none():
     client, model, _mv = _make_client(version_exists=False)
 
-    _run(client, description=description, apply_deployment=True)
+    _run(client, description=None, apply_deployment=True)
 
     assert model.create_version.call_args.kwargs["description"] is None
+
+
+def test_empty_target_description_is_read_as_missing(tmp_path):
+    # "" must never reach the SDK: ModelVersion.update would send it and wipe the text.
+    cfg = _pipeline_cfg(tmp_path, {"model_version": {**TARGET, "description": ""}})
+
+    (target,) = _get_model_targets(cfg)
+
+    assert target.get("description") is None
 
 
 # ── Thumbnail ────────────────────────────────────────────────────────────────
@@ -667,29 +674,29 @@ def test_duplicate_targets_with_different_values_are_rejected(tmp_path):
         _get_model_targets(cfg)
 
 
-def test_precheck_warns_once_when_existing_model_ignores_its_entry(capsys):
+def test_precheck_notes_once_when_existing_model_ignores_its_entry(capsys):
     client, _model, _mv = _make_client(version_exists=True)
     targets = (TARGET, {**TARGET, "name": "v2"})
 
     _run(client, apply_deployment=False, targets=targets, model_settings=MODEL_DETAILS)
 
-    assert capsys.readouterr().out.count("entry is ignored") == 1
+    assert capsys.readouterr().out.count("entry not applied") == 1
 
 
-def test_deploy_phase_does_not_repeat_the_ignored_entry_warning(capsys):
+def test_deploy_phase_does_not_repeat_the_ignored_entry_note(capsys):
     client, _model, _mv = _make_client(version_exists=True)
 
     _run(client, apply_deployment=True, model_settings=MODEL_DETAILS)
 
-    assert "entry is ignored" not in capsys.readouterr().out
+    assert "entry not applied" not in capsys.readouterr().out
 
 
-def test_no_warning_for_existing_model_without_entry(capsys):
+def test_no_note_for_existing_model_without_entry(capsys):
     client, _model, _mv = _make_client(version_exists=True)
 
     _run(client, apply_deployment=False)
 
-    assert "entry is ignored" not in capsys.readouterr().out
+    assert "entry not applied" not in capsys.readouterr().out
 
 
 def test_created_model_with_failing_details_stops_with_a_clear_error(capsys):
@@ -702,6 +709,25 @@ def test_created_model_with_failing_details_stops_with_a_clear_error(capsys):
     err = capsys.readouterr().err
     assert "was created, but its [[models]] details" in err
     assert "tag API down" in err
+
+
+def test_deploy_phase_model_setup_failure_is_a_per_target_error(capsys):
+    client, model, _mv = _client_creating_model()
+    # Missing at deploy time, created by the first target, then found by the second.
+    client.get_model.side_effect = [ResourceNotFoundError("missing"), model]
+    model.add_tags.side_effect = RuntimeError("tag API down")
+
+    results = _run(
+        client,
+        apply_deployment=True,
+        targets=(TARGET, {**TARGET, "name": "v2"}),
+        model_settings=MODEL_DETAILS,
+    )
+
+    assert [status for _label, status, _details in results] == ["Error", "Created"]
+    assert "ModelSetupError" in results[0][2]
+    assert "tag API down" in results[0][2]
+    assert "was created, but its [[models]] details" in capsys.readouterr().err
 
 
 def test_deploy_failure_is_reported_per_target():
