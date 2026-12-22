@@ -66,11 +66,24 @@ class BaseTemplate(ABC):
         run_config_path = self.pipeline_dir / "runs" / "run_config.toml"
         self._write_file(run_config_path, run_config_content)
 
+    def get_config_toml_comments(self) -> str:
+        """Return comments appended to config.toml (toml.dump cannot write any)."""
+        return ""
+
+    def append_config_toml_comments(self, config_path: Path | None = None):
+        """Append get_config_toml_comments() to config.toml, e.g. after it was saved again."""
+        comments = self.get_config_toml_comments()
+        if comments:
+            config_path = config_path or self.pipeline_dir / "config.toml"
+            with config_path.open("a") as config_file:
+                config_file.write(comments)
+
     def write_config_toml(self):
         config_data = self.get_config_toml()
         config_path = self.pipeline_dir / "config.toml"
         with config_path.open("w") as config_file:
             toml.dump(config_data, config_file)
+        self.append_config_toml_comments(config_path)
 
     def post_init_environment(self):
         """Create a local .venv and install dependencies from pyproject.toml or requirements.txt."""
