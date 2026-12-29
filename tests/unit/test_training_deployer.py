@@ -4,10 +4,12 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call
+from uuid import uuid4
 
 import pytest
 import typer
 from picsellia.exceptions import ResourceNotFoundError
+from picsellia.sdk.connection import Connection
 from picsellia.types.enums import Framework, InferenceType, ObjectDataType
 
 from picsellia_pipelines_cli.commands.training.deployer import (
@@ -228,18 +230,27 @@ def _tag(name):
     return tag
 
 
+def _set_organization_tags(client, target_type, names):
+    """Serve `names` like the paginated tag endpoint does."""
+    items = [
+        {"id": str(uuid4()), "name": name, "target_type": target_type} for name in names
+    ]
+
+    def get(path, params):
+        assert path == f"/api/organization/{client.id}/tags"
+        assert params["target_type"] == target_type
+        page = items[params["offset"] : params["offset"] + params["limit"]]
+        return MagicMock(json=lambda: {"items": page, "count": len(items)})
+
+    client.connection = MagicMock(spec=Connection)
+    client.connection.get.side_effect = get
+
+
 def _client_with_tags(current, known):
     """Version tagged with `current`; `known` tags exist in the organization."""
     client, model, mv = _make_client(version_exists=True)
     mv.get_tags.return_value = [_tag(name) for name in current]
-    org_tags = {name: _tag(name) for name in known}
-
-    def find(name):
-        if name not in org_tags:
-            raise ResourceNotFoundError(name)
-        return org_tags[name]
-
-    client.find_model_version_tag.side_effect = find
+    _set_organization_tags(client, "MODEL_VERSION", known)
     client.create_model_version_tag.side_effect = _tag
     return client, model, mv
 
@@ -303,7 +314,7 @@ def test_precheck_never_touches_tags():
     _run(client, apply_deployment=False, tags=["b"])
 
     mv.get_tags.assert_not_called()
-    client.find_model_version_tag.assert_not_called()
+    client.connection.get.assert_not_called()
 
 
 def test_deploy_tags_are_resolved_once_for_several_targets():
@@ -313,7 +324,42 @@ def test_deploy_tags_are_resolved_once_for_several_targets():
 
     _run(client, apply_deployment=True, targets=(first, second))
 
-    client.find_model_version_tag.assert_called_once_with("shared")
+    client.connection.get.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "known",
+    [["mask-rcnn", "mask2former"], ["mask-rcnn"], ["Mask"]],
+    ids=["several-tags-contain-it", "one-tag-contains-it", "other-case"],
+)
+def test_deploy_tags_only_match_the_exact_name(known):
+    client, _model, mv = _client_with_tags(current=[], known=known)
+
+    _run(client, apply_deployment=True, tags=["mask"])
+
+    client.create_model_version_tag.assert_called_once_with("mask")
+    assert _names(mv.add_tags.call_args) == ["mask"]
+
+
+def test_deploy_tags_reuses_the_exact_tag_among_similar_ones():
+    client, _model, mv = _client_with_tags(
+        current=[], known=["instance-segmentation", "segmentation"]
+    )
+
+    _run(client, apply_deployment=True, tags=["segmentation"])
+
+    client.create_model_version_tag.assert_not_called()
+    assert _names(mv.add_tags.call_args) == ["segmentation"]
+
+
+def test_deploy_tags_finds_a_tag_after_the_first_page():
+    known = [f"tag-{i}" for i in range(250)]
+    client, _model, mv = _client_with_tags(current=[], known=known)
+
+    _run(client, apply_deployment=True, tags=["tag-249"])
+
+    client.create_model_version_tag.assert_not_called()
+    assert _names(mv.add_tags.call_args) == ["tag-249"]
 
 
 @pytest.mark.parametrize(
@@ -419,14 +465,7 @@ MODEL_DETAILS = {"MyModel": {"description": "All detectors", "tags": ["yolo", "k
 
 def _client_creating_model(known_model_tags=()):
     client, model, mv = _make_client(version_exists=False, model_exists=False)
-    org_tags = {name: _tag(name) for name in known_model_tags}
-
-    def find(name):
-        if name not in org_tags:
-            raise ResourceNotFoundError(name)
-        return org_tags[name]
-
-    client.find_model_tag.side_effect = find
+    _set_organization_tags(client, "MODEL", known_model_tags)
     client.create_model_tag.side_effect = _tag
     return client, model, mv
 
@@ -469,7 +508,7 @@ def test_existing_model_is_never_modified():
     client.create_model.assert_not_called()
     model.update.assert_not_called()
     model.add_tags.assert_not_called()
-    client.find_model_tag.assert_not_called()
+    client.connection.get.assert_not_called()
 
 
 TARGETS = [TARGET, {**TARGET, "origin_name": "Other"}]
