@@ -4,7 +4,7 @@ import orjson
 import typer
 from picsellia import Client, Model, ModelVersion, Tag
 from picsellia.exceptions import ResourceNotFoundError
-from picsellia.types.enums import Framework, InferenceType, ObjectDataType
+from picsellia.types.enums import Framework, InferenceType, ObjectDataType, TagTarget
 
 from picsellia_pipelines_cli.utils.dataset_constraints import (
     apply_dataset_constraints,
@@ -504,22 +504,56 @@ def _parse_labels(value, field: str) -> dict[str, str]:
     return dict(sorted(labels.items(), key=lambda item: int(item[0])))
 
 
-def _get_or_create_tag(name: str, cache: dict[str, Tag], find, create) -> Tag:
-    """Find an organization tag by name with `find`, creating it with `create`."""
+_TAGS_PAGE_SIZE = 100
+
+
+def _list_organization_tags(client: Client, target: TagTarget) -> list[Tag]:
+    """List every organization tag of a target type.
+
+    The endpoint is paginated and the SDK only reads its first page.
+    """
+    tags: list[Tag] = []
+    while True:
+        page = client.connection.get(
+            f"/api/organization/{client.id}/tags",
+            params={
+                "target_type": target.value,
+                "limit": _TAGS_PAGE_SIZE,
+                "offset": len(tags),
+            },
+        ).json()
+        tags += [Tag(client.connection, item) for item in page["items"]]
+        if not page["items"] or len(tags) >= page["count"]:
+            return tags
+
+
+def _get_or_create_tag(
+    client: Client, name: str, cache: dict[str, Tag], target: TagTarget, create
+) -> Tag:
+    """Get the organization tag named exactly `name`, creating it with `create`.
+
+    The find_*_tag methods of the SDK are not used: they match every tag whose name
+    contains `name`, so "mask" fails when "mask-rcnn" and "mask2former" exist, and
+    returns the wrong tag when only one of them does.
+    """
+    if not cache:
+        for tag in _list_organization_tags(client, target):
+            cache.setdefault(tag.name, tag)
     if name not in cache:
-        try:
-            cache[name] = find(name)
-        except ResourceNotFoundError:
-            cache[name] = create(name)
+        cache[name] = create(name)
     return cache[name]
 
 
 def _get_or_create_model_version_tag(
     client: Client, name: str, cache: dict[str, Tag]
 ) -> Tag:
-    """Find an organization model version tag by name, creating it if missing."""
+    """Get an organization model version tag by its exact name, creating it if missing."""
     return _get_or_create_tag(
-        name, cache, client.find_model_version_tag, client.create_model_version_tag
+        client,
+        name,
+        cache,
+        TagTarget.MODEL_VERSION,
+        client.create_model_version_tag,
     )
 
 
@@ -646,7 +680,7 @@ def _set_new_model_details(
         model.add_tags(
             [
                 _get_or_create_tag(
-                    tag, tag_cache, client.find_model_tag, client.create_model_tag
+                    client, tag, tag_cache, TagTarget.MODEL, client.create_model_tag
                 )
                 for tag in tag_names
             ]
